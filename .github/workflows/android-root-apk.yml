@@ -1,0 +1,231 @@
+name: Android Root APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a new personal Root prerelease after exact-SHA main CI succeeds
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-root-apk-main
+  cancel-in-progress: false
+
+env:
+  FLUTTER_VERSION: 3.47.7
+  NODE_VERSION: 24.22.1
+  GRADLE_VERSION: 9.3.1
+  DSH_MAVEN_MIRRORS: 0
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'FlyCatdev/dsh-Go-root' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      version: ${{ steps.source.outputs.version }}
+      tag: ${{ steps.source.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check personal signing configuration before building
+        env:
+          ROOT_ANDROID_KEYSTORE_BASE64: ${{ secrets.ROOT_ANDROID_KEYSTORE_BASE64 }}
+          ROOT_ANDROID_STORE_PASSWORD: ${{ secrets.ROOT_ANDROID_STORE_PASSWORD }}
+          ROOT_ANDROID_KEY_ALIAS: ${{ secrets.ROOT_ANDROID_KEY_ALIAS }}
+          ROOT_ANDROID_KEY_PASSWORD: ${{ secrets.ROOT_ANDROID_KEY_PASSWORD }}
+          ROOT_ANDROID_CERT_SHA256: ${{ vars.ROOT_ANDROID_CERT_SHA256 }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          names = ['ROOT_ANDROID_KEYSTORE_BASE64', 'ROOT_ANDROID_STORE_PASSWORD', 'ROOT_ANDROID_KEY_ALIAS', 'ROOT_ANDROID_KEY_PASSWORD']
+          missing = [name for name in names if not os.environ.get(name)]
+          if missing:
+              raise SystemExit('Missing repository signing secrets: ' + ', '.join(missing))
+          if not re.fullmatch(r'[0-9a-fA-F]{64}', os.environ.get('ROOT_ANDROID_CERT_SHA256', '')):
+              raise SystemExit('ROOT_ANDROID_CERT_SHA256 must be a public 64-digit hex fingerprint without colons')
+          print('Personal signing configuration is present; no values displayed.')
+          PY
+      - name: Validate Root source version and exact checkout
+        id: source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          version=$(python3 -I tooling/root_apk_release.py version)
+          printf 'sha=%s\nversion=%s\ntag=v%s\n' "$GITHUB_SHA" "$version" "$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+          # Signing properties must never reach Gradle configuration caches.
+          cache-disabled: true
+      - name: Resolve Flutter plugins and generate localization and guides
+        run: |
+          set -euo pipefail
+          (cd app && flutter pub get --enforce-lockfile)
+          printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > app/android/local.properties
+          python3 app/tool/l10n_merge.py
+          python3 app/tool/guide_sync.py
+          python3 app/tool/l10n_merge.py --check
+          python3 app/tool/guide_sync.py --check
+          git diff --exit-code -- app/lib/l10n app/assets/skills
+      - name: Create the standard Gradle wrapper
+        working-directory: app/android
+        run: gradle --no-daemon wrapper --gradle-version "$GRADLE_VERSION"
+      - name: Restore verified runtime downloads
+        id: runtime-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: runtime/.cache
+          key: runtime-downloads-v1-${{ hashFiles('runtime/build-runtime.sh', 'runtime/locks/**') }}
+          restore-keys: runtime-downloads-v1-
+      - name: Build the full arm64 runtime
+        run: runtime/build-runtime.sh arm64-v8a
+      - name: Validate the runtime bundle
+        run: python3 -I tooling/check_runtime_bundle.py arm64
+      - name: Save verified runtime download inputs
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: runtime/.cache
+          key: ${{ steps.runtime-cache.outputs.cache-primary-key }}
+      - name: Prepare private personal signing inputs
+        id: signing
+        env:
+          ROOT_ANDROID_KEYSTORE_BASE64: ${{ secrets.ROOT_ANDROID_KEYSTORE_BASE64 }}
+          ROOT_ANDROID_STORE_PASSWORD: ${{ secrets.ROOT_ANDROID_STORE_PASSWORD }}
+          ROOT_ANDROID_KEY_ALIAS: ${{ secrets.ROOT_ANDROID_KEY_ALIAS }}
+          ROOT_ANDROID_KEY_PASSWORD: ${{ secrets.ROOT_ANDROID_KEY_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import base64, os
+          from pathlib import Path
+          os.umask(0o077)
+          folder = Path(os.environ['RUNNER_TEMP']).resolve() / 'dsh-root-signing'
+          properties = Path('app/android/key.properties')
+          if folder.exists() or properties.exists() or properties.is_symlink():
+              raise SystemExit('Signing paths already exist; refusing to overwrite')
+          folder.mkdir(mode=0o700)
+          owner = os.environ['GITHUB_RUN_ID'] + ':' + os.environ['GITHUB_RUN_ATTEMPT']
+          (folder / '.workflow-owned').write_text(owner)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
+              outputs.write('owned=true\n')
+          key = folder / 'root-release.jks'
+          with key.open('xb') as stream:
+              stream.write(base64.b64decode(''.join(os.environ['ROOT_ANDROID_KEYSTORE_BASE64'].split()), validate=True))
+          if not key.stat().st_size:
+              raise SystemExit('Decoded personal keystore is empty')
+          def escape(value):
+              raw = value.encode('utf-16-be')
+              return ''.join('\\u' + raw[index:index + 2].hex() for index in range(0, len(raw), 2))
+          values = {'storeFile': str(key), 'storePassword': os.environ['ROOT_ANDROID_STORE_PASSWORD'],
+                    'keyAlias': os.environ['ROOT_ANDROID_KEY_ALIAS'], 'keyPassword': os.environ['ROOT_ANDROID_KEY_PASSWORD']}
+          with properties.open('x', encoding='ascii') as stream:
+              for name, value in values.items():
+                  escaped = escape(value)
+                  stream.write(name + '=' + escaped + '\n')
+          print('Private personal signing inputs prepared; no values displayed.')
+          PY
+      - name: Build signed separate arm64 Root APK
+        env:
+          GRADLE_OPTS: -Dorg.gradle.configuration-cache=false -Dorg.gradle.caching=false
+        run: tooling/build-apk.sh --side --no-companion -f arm64
+      - name: Verify package, version, ABI and all signing schemes
+        env:
+          ROOT_ANDROID_CERT_SHA256: ${{ vars.ROOT_ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          tools=$(python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          root = Path(os.environ['ANDROID_HOME']) / 'build-tools'
+          available = [path for path in root.iterdir() if (path / 'aapt2').is_file() and (path / 'apksigner').is_file()]
+          if not available:
+              raise SystemExit('Android build tools are missing')
+          print(max(available, key=lambda path: tuple(int(n) for n in re.findall(r'\d+', path.name))))
+          PY
+          )
+          python3 -I tooling/root_apk_release.py stage \
+            --repository "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" --sha "$GITHUB_SHA" \
+            --cert "$ROOT_ANDROID_CERT_SHA256" --aapt2 "$tools/aapt2" --apksigner "$tools/apksigner" \
+            --apk app/build/app/outputs/flutter-apk/app-arm64-release.apk
+      - name: Remove only this workflow's private signing files
+        if: always() && steps.signing.outputs.owned == 'true'
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          temp = Path(os.environ['RUNNER_TEMP']).resolve()
+          folder = temp / 'dsh-root-signing'
+          marker = folder / '.workflow-owned'
+          if marker.is_file() and not marker.is_symlink() and marker.read_text() == os.environ['GITHUB_RUN_ID'] + ':' + os.environ['GITHUB_RUN_ATTEMPT']:
+              properties = Path.cwd() / 'app/android/key.properties'
+              expected = Path.cwd().resolve() / 'app/android/key.properties'
+              paths = [properties, folder / 'root-release.jks', marker]
+              for path in paths:
+                  if path == properties and path.resolve() != expected:
+                      raise SystemExit('Unexpected signing properties path')
+                  if path != properties and (folder.resolve().parent != temp or path.resolve().parent != folder):
+                      raise SystemExit('Unexpected private signing path')
+                  if path.exists():
+                      path.unlink()
+              folder.rmdir()
+          PY
+      - name: Upload only the verified public APK bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: root-apk-arm64
+          path: dist-root-apk/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+  publish:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'FlyCatdev/dsh-Go-root' && github.ref == 'refs/heads/main' && inputs.publish == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.build.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: root-apk-arm64
+          path: dist-root-apk
+      - name: Require exact-SHA main CI and create a new personal prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROOT_ANDROID_CERT_SHA256: ${{ vars.ROOT_ANDROID_CERT_SHA256 }}
+          BUILT_SHA: ${{ needs.build.outputs.sha }}
+          BUILT_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          python3 -I tooling/root_apk_release.py publish \
+            --repository "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" --sha "$BUILT_SHA" \
+            --version "$BUILT_VERSION" --cert "$ROOT_ANDROID_CERT_SHA256"
