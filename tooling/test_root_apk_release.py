@@ -1,6 +1,8 @@
 import argparse
 import importlib.util
 import json
+import os
+import textwrap
 from pathlib import Path
 import subprocess
 import tempfile
@@ -202,6 +204,60 @@ class RootApkReleaseTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "release already exists"): release.publish(self.args(folder))
                 tag.assert_not_called()
 
+    def exercise_pinned_ndk_setup(self, pinned, installed):
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/android-root-apk.yml"
+        text = workflow.read_text()
+        step = text.split("      - name: Install the pinned tawcroot NDK\n", 1)[1].split("      - uses:", 1)[0]
+        script = step.split("          python3 - <<'PY'\n", 1)[1].split("\n          PY", 1)[0]
+        script = textwrap.dedent(script)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "runtime/tawcroot/source.json"
+            source.parent.mkdir(parents=True)
+            source.write_text(json.dumps({"ndkVersion": pinned}))
+            sdk = root / "android-sdk"
+            manager = sdk / "cmdline-tools/latest/bin/sdkmanager"
+            manager.parent.mkdir(parents=True)
+            manager.write_text("local mock; never executed")
+            ndk = sdk / "ndk" / pinned
+            output = root / "github-env"
+            def install(argv, **options):
+                self.assertEqual([str(manager), "--sdk_root=" + str(sdk), "--install", "ndk;" + pinned], argv)
+                self.assertEqual("y\n" * 100, options["input"])
+                self.assertTrue(options["check"])
+                self.assertLessEqual(options["timeout"], 1200)
+                self.assertNotIn("shell", options)
+                ndk.mkdir(parents=True)
+                (ndk / "source.properties").write_text("Pkg.Desc = Android NDK\nPkg.Revision = " + installed + "\n")
+                tools = ndk / "toolchains/llvm/prebuilt/linux-x86_64/bin"
+                tools.mkdir(parents=True)
+                for name in ["clang", "llvm-strip"]:
+                    (tools / name).write_text("mock tool; never executed")
+                return subprocess.CompletedProcess(argv, 0)
+            previous = Path.cwd()
+            try:
+                os.chdir(root)
+                with patch.dict(os.environ, {"ANDROID_HOME": str(sdk), "ANDROID_NDK_HOME": "/inherited/wrong-ndk", "ANDROID_NDK_ROOT": "/inherited/wrong-ndk", "GITHUB_ENV": str(output)}), patch("subprocess.run", side_effect=install) as sdkmanager:
+                    if pinned != installed:
+                        with self.assertRaisesRegex(SystemExit, "revision differs"):
+                            exec(compile(script, str(workflow), "exec"), {})
+                        self.assertFalse(output.exists())
+                    else:
+                        exec(compile(script, str(workflow), "exec"), {})
+                        selected = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                        self.assertEqual(str(ndk), selected["ANDROID_NDK_HOME"])
+                        self.assertEqual(str(ndk), selected["ANDROID_NDK_ROOT"])
+                    sdkmanager.assert_called_once()
+            finally:
+                os.chdir(previous)
+
+    def test_ndk_step_uses_source_pin_and_overrides_inherited_ndk(self):
+        for version in ["28.2.13676358", "29.7.12345678"]:
+            self.exercise_pinned_ndk_setup(version, version)
+
+    def test_ndk_step_rejects_wrong_installed_revision_before_export(self):
+        self.exercise_pinned_ndk_setup("28.2.13676358", "27.2.12479018")
+
     def test_workflow_is_manual_fork_only_and_has_no_production_publish(self):
         workflow = Path(__file__).resolve().parents[1] / ".github/workflows/android-root-apk.yml"
         text = workflow.read_text()
@@ -214,6 +270,9 @@ class RootApkReleaseTest(unittest.TestCase):
         self.assertIn("runtime/build-runtime.sh arm64-v8a", text)
         self.assertIn("tooling/check_runtime_bundle.py arm64", text)
         self.assertIn("cache-disabled: true", text)
+        self.assertLess(text.index("java-version: '17'"), text.index("Install the pinned tawcroot NDK"))
+        self.assertLess(text.index("Install the pinned tawcroot NDK"), text.index("Create the standard Gradle wrapper"))
+        self.assertLess(text.index("Install the pinned tawcroot NDK"), text.index("Prepare private personal signing inputs"))
         self.assertNotIn("publish-release.sh", text)
         self.assertNotIn("--beta", text)
         publish = text.split("\n  publish:", 1)[1]

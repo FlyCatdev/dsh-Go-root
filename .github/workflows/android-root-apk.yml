@@ -75,6 +75,41 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Install the pinned tawcroot NDK
+        run: |
+          python3 - <<'PY'
+          import json, os, re, shutil, subprocess
+          from pathlib import Path
+          version = json.loads(Path('runtime/tawcroot/source.json').read_text())['ndkVersion']
+          if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
+              raise SystemExit('Invalid pinned tawcroot NDK version')
+          sdk_value = os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT')
+          if not sdk_value:
+              raise SystemExit('Android SDK location is missing')
+          sdk = Path(sdk_value).resolve()
+          manager = sdk / 'cmdline-tools/latest/bin/sdkmanager'
+          if not manager.is_file():
+              discovered = shutil.which('sdkmanager')
+              if not discovered:
+                  raise SystemExit('Android sdkmanager is missing')
+              manager = Path(discovered)
+          subprocess.run([str(manager), '--sdk_root=' + str(sdk), '--install', 'ndk;' + version],
+                         input='y\n' * 100, text=True, check=True, timeout=1200)
+          ndk = sdk / 'ndk' / version
+          properties = {}
+          for line in (ndk / 'source.properties').read_text().splitlines():
+              if '=' in line:
+                  key, value = line.split('=', 1)
+                  properties[key.strip()] = value.strip()
+          if properties.get('Pkg.Revision') != version:
+              raise SystemExit('Installed NDK revision differs from the tawcroot pin')
+          tools = ndk / 'toolchains/llvm/prebuilt/linux-x86_64/bin'
+          if not all((tools / name).is_file() for name in ['clang', 'llvm-strip']):
+              raise SystemExit('Pinned NDK compiler tools are missing')
+          with open(os.environ['GITHUB_ENV'], 'a') as outputs:
+              outputs.write('ANDROID_NDK_HOME=' + str(ndk) + '\nANDROID_NDK_ROOT=' + str(ndk) + '\n')
+          print('Pinned tawcroot NDK installed and selected: ' + version)
+          PY
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
