@@ -61,6 +61,27 @@ def badging(text, version):
     return code
 
 
+def public_signer_diagnostics(text):
+    # These are diagnostic candidates only, never accepted signer identities. Do not echo
+    # certificate DN/subject/issuer, arbitrary SDK text, or anything except public digests.
+    candidates = []
+    for number, line in enumerate(text.splitlines(), 1):
+        if not re.search(r"certificate.*SHA[- ]?256", line, re.I):
+            continue
+        if re.search(r"certificate\s+(?:DN|subject|issuer)\b|public key", line, re.I):
+            continue
+        hashes = re.findall(r"(?<![0-9a-fA-F])(?:[0-9a-fA-F]{64}|(?:[0-9a-fA-F]{2}:){31}[0-9a-fA-F]{2})(?![0-9a-fA-F])", line)
+        for value in hashes[:1]:
+            candidates.append({"line": number, "sha256": value.replace(":", "").lower(),
+                               "digest_label": bool(re.search(r"\bdigest\b", line, re.I)),
+                               "fingerprint_label": bool(re.search(r"\bfingerprint\b", line, re.I)),
+                               "indented": bool(line[:1].isspace())})
+        if len(candidates) == 4:
+            break
+    counts = re.findall(r"^\s*Number of signers:\s*([0-9]{1,6})\s*$", text, re.M | re.I)[:4]
+    return {"certificate_candidates": candidates, "number_of_signers": counts}
+
+
 def signer(text, expected):
     require(CERT.fullmatch(expected) is not None, "ROOT_ANDROID_CERT_SHA256 must be 64 hex digits without colons")
     for scheme in ("v1", "v2", "v3"):
@@ -68,8 +89,15 @@ def signer(text, expected):
                 "APK must verify with v1, v2 and v3 signatures")
     require(not re.search(r"CN\s*=\s*\"?Android Debug\"?(?:\s*[,\n]|\s*$)", text, re.I), "Android Debug certificate is forbidden")
     certs = re.findall(r"^Signer #[0-9]+ certificate SHA-256 digest:\s*([0-9a-fA-F:]+)\s*$", text, re.M)
-    require(len(certs) == 1 and certs[0].replace(":", "").lower() == expected.lower(), "Signing certificate mismatch")
-    return expected.lower()
+    expected = expected.lower()
+    observed = [value.replace(":", "").lower() for value in certs]
+    public = [value if len(value) == 64 else "<invalid digest length " + str(len(value)) + ">" for value in observed[:4]]
+    detail = "parsed_count=" + str(len(certs)) + "; expected_sha256=" + expected + "; observed_sha256=" + json.dumps(public)
+    require(certs, "Missing signer certificate SHA-256 line: " + detail + "; public_diagnostics=" +
+            json.dumps(public_signer_diagnostics(text), sort_keys=True))
+    require(len(certs) == 1, "Multiple signer certificate SHA-256 lines: " + detail)
+    require(observed[0] == expected, "Signing certificate SHA-256 mismatch: " + detail)
+    return expected
 
 
 def stage(args):

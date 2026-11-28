@@ -157,9 +157,10 @@ jobs:
           ROOT_ANDROID_STORE_PASSWORD: ${{ secrets.ROOT_ANDROID_STORE_PASSWORD }}
           ROOT_ANDROID_KEY_ALIAS: ${{ secrets.ROOT_ANDROID_KEY_ALIAS }}
           ROOT_ANDROID_KEY_PASSWORD: ${{ secrets.ROOT_ANDROID_KEY_PASSWORD }}
+          ROOT_ANDROID_CERT_SHA256: ${{ vars.ROOT_ANDROID_CERT_SHA256 }}
         run: |
           python3 - <<'PY'
-          import base64, os
+          import base64, hashlib, os, subprocess
           from pathlib import Path
           os.umask(0o077)
           folder = Path(os.environ['RUNNER_TEMP']).resolve() / 'dsh-root-signing'
@@ -176,6 +177,14 @@ jobs:
               stream.write(base64.b64decode(''.join(os.environ['ROOT_ANDROID_KEYSTORE_BASE64'].split()), validate=True))
           if not key.stat().st_size:
               raise SystemExit('Decoded personal keystore is empty')
+          exported = subprocess.run(['keytool', '-exportcert', '-alias', os.environ['ROOT_ANDROID_KEY_ALIAS'],
+                                     '-keystore', str(key), '-storepass:env', 'ROOT_ANDROID_STORE_PASSWORD'],
+                                    capture_output=True, check=True, timeout=60)
+          certificate = hashlib.sha256(exported.stdout).hexdigest()
+          expected = os.environ['ROOT_ANDROID_CERT_SHA256'].lower()
+          print('Prepared keystore public certificate SHA-256: ' + certificate)
+          if certificate != expected:
+              raise SystemExit('Prepared keystore public certificate differs from the configured pin: ' + expected)
           def escape(value):
               raw = value.encode('utf-16-be')
               return ''.join('\\u' + raw[index:index + 2].hex() for index in range(0, len(raw), 2))

@@ -1,4 +1,7 @@
 import argparse
+import contextlib
+import hashlib
+import io
 import importlib.util
 import json
 import os
@@ -91,6 +94,83 @@ class RootApkReleaseTest(unittest.TestCase):
                      self.signature() + "Signer #2 certificate SHA-256 digest: " + self.cert + "\n"]:
             with self.assertRaises(ValueError): release.signer(text, self.cert)
         with self.assertRaises(ValueError): release.signer(self.signature(), "bb:bb")
+
+    def test_workflow_prechecks_only_public_der_before_gradle_properties(self):
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/android-root-apk.yml"
+        step = workflow.read_text().split("      - name: Prepare private personal signing inputs\n", 1)[1].split("      - name: Build signed separate arm64 Root APK", 1)[0]
+        self.assertIn("ROOT_ANDROID_CERT_SHA256: ${{ vars.ROOT_ANDROID_CERT_SHA256 }}", step)
+        self.assertLess(step.index("if certificate != expected:"), step.index("with properties.open"))
+        code = textwrap.dedent("          exported = subprocess.run" + step.split("          exported = subprocess.run", 1)[1].split("          def escape(value):", 1)[0])
+        public_der = b"synthetic public certificate DER bytes; never a private key"
+        fingerprint = hashlib.sha256(public_der).hexdigest()
+        for expected in [fingerprint, "0" * 64]:
+            captured = io.StringIO()
+            with patch.dict(os.environ, {"ROOT_ANDROID_KEY_ALIAS": "synthetic-alias", "ROOT_ANDROID_STORE_PASSWORD": "SYNTHETIC_PASSWORD_NOT_FOR_ARGV", "ROOT_ANDROID_CERT_SHA256": expected.upper()}), patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, public_der, b"UNSAFE_GENERAL_OUTPUT")) as keytool, contextlib.redirect_stdout(captured):
+                scope = {"subprocess": subprocess, "hashlib": hashlib, "os": os, "key": Path("/synthetic/not-read.jks")}
+                if expected == fingerprint:
+                    exec(compile(code, str(workflow), "exec"), scope)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "public certificate differs"):
+                        exec(compile(code, str(workflow), "exec"), scope)
+                argv = keytool.call_args.args[0]
+                self.assertEqual(["keytool", "-exportcert"], argv[:2])
+                self.assertIn("-storepass:env", argv)
+                self.assertNotIn("SYNTHETIC_PASSWORD_NOT_FOR_ARGV", argv)
+                self.assertNotIn("-rfc", argv)
+                self.assertTrue(keytool.call_args.kwargs["capture_output"])
+                self.assertTrue(keytool.call_args.kwargs["check"])
+                self.assertLessEqual(keytool.call_args.kwargs["timeout"], 60)
+            self.assertIn(fingerprint, captured.getvalue())
+            self.assertNotIn("synthetic public certificate DER bytes", captured.getvalue())
+            self.assertNotIn("UNSAFE_GENERAL_OUTPUT", captured.getvalue())
+            self.assertNotIn("SYNTHETIC_PASSWORD_NOT_FOR_ARGV", captured.getvalue())
+
+    def test_signer_diagnostics_distinguish_missing_multiple_and_wrong_hash(self):
+        changed = self.signature().replace("certificate SHA-256 digest:", "certificate SHA-256 fingerprint:") + "Number of signers: 1\n"
+        with self.assertRaisesRegex(ValueError, "Missing signer.*parsed_count=0") as missing:
+            release.signer(changed, self.cert)
+        self.assertIn(self.cert, str(missing.exception))
+        self.assertIn('"fingerprint_label": true', str(missing.exception))
+        self.assertIn('"number_of_signers": ["1"]', str(missing.exception))
+        multiple = self.signature() + "Signer #2 certificate SHA-256 digest: " + "c" * 64 + "\n"
+        with self.assertRaisesRegex(ValueError, "Multiple signer.*parsed_count=2") as repeated:
+            release.signer(multiple, self.cert)
+        self.assertIn("c" * 64, str(repeated.exception))
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch: parsed_count=1") as different:
+            release.signer(self.signature(cert="c" * 64), self.cert)
+        self.assertIn("expected_sha256=" + self.cert, str(different.exception))
+        self.assertIn("c" * 64, str(different.exception))
+
+    def test_signer_diagnostic_candidates_are_bounded_and_never_echo_dn_or_general_output(self):
+        text = self.signature().split("Signer #1 certificate DN:", 1)[0]
+        text += "Signer #1 certificate DN: CN=PRIVATE_SUBJECT SHA-256 digest: " + "e" * 64 + "\n"
+        text += "password=NEVER_ECHO_THIS\nSigner #1 public key SHA-256 digest: " + "d" * 64 + "\n"
+        for number in range(1, 10):
+            text += "  Signer #" + str(number) + " certificate SHA-256 fingerprint: " + format(number, "064x") + "\n"
+            text += "Number of signers: " + str(number) + "\n"
+        diagnostics = release.public_signer_diagnostics(text)
+        self.assertEqual(4, len(diagnostics["certificate_candidates"]))
+        self.assertEqual(["1", "2", "3", "4"], diagnostics["number_of_signers"])
+        self.assertTrue(all(row["indented"] for row in diagnostics["certificate_candidates"]))
+        with self.assertRaisesRegex(ValueError, "Missing signer") as error:
+            release.signer(text, self.cert)
+        message = str(error.exception)
+        for forbidden in ["PRIVATE_SUBJECT", "NEVER_ECHO_THIS", "password=", "e" * 64, "d" * 64]:
+            self.assertNotIn(forbidden, message)
+        self.assertLess(len(message), 1800)
+
+    def test_signer_diagnostics_do_not_change_original_acceptance(self):
+        self.assertEqual(self.cert, release.signer(self.signature(), self.cert.upper()))
+        colon = ":".join(self.cert[index:index + 2] for index in range(0, len(self.cert), 2))
+        self.assertEqual(self.cert, release.signer(self.signature(cert=colon), self.cert))
+        with self.assertRaisesRegex(ValueError, "Missing signer"):
+            release.signer(self.signature().replace("Signer #1", " signer #1"), self.cert)
+
+    def test_invalid_digest_diagnostic_does_not_dump_unbounded_hex(self):
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch") as error:
+            release.signer(self.signature(cert="a" * 10000), self.cert)
+        self.assertIn("invalid digest length 10000", str(error.exception))
+        self.assertLess(len(str(error.exception)), 300)
 
     def test_ci_must_be_the_exact_main_push_and_latest_matching_run(self):
         good = {"databaseId": 10, "headSha": self.sha, "event": "push", "headBranch": "main", "status": "completed", "conclusion": "success"}
