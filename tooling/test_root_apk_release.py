@@ -170,10 +170,12 @@ class RootApkReleaseTest(unittest.TestCase):
         self.assertIn("invalid digest length 10000", str(error.exception))
         self.assertLess(len(str(error.exception)), 300)
 
-    def test_strict_sdk_signer_decorations_are_supported_as_synthetic_formats(self):
-        # These are grammar fixtures, not a claim about the missing real SDK header.
+    def test_sdk_display_labels_do_not_replace_certificate_field_identity(self):
+        # Synthetic display variants, not a claim about the missing real SDK header.
         labels = ["Signer", "Signer #1", "Signer (minSdkVersion=28, maxSdkVersion=2147483647)",
-                  "Signer #1 (v3.1)", "Signer (minSdkVersion=24, maxSdkVersion=27) #1"]
+                  "Signer #1 (v3.1)", "Signer (minSdkVersion=24, maxSdkVersion=27) #1",
+                  "Signer #1:", "Signer #1 [SDK 21..35]:", "Signer #1; minSdkVersion=28, maxSdkVersion=35:",
+                  "Signer (v1) (v2)", "Signer [unknown display]", "Signer # 1"]
         for label in labels:
             text = self.signature().replace("Signer #1 certificate SHA-256 digest:", label + " certificate SHA-256 digest:")
             self.assertEqual(self.cert, release.signer(text, self.cert))
@@ -215,7 +217,8 @@ class RootApkReleaseTest(unittest.TestCase):
         for value in ["b" * 63, "b" * 65, "g" * 64, "b" * 32 + ":" + "b" * 32]:
             with self.assertRaisesRegex(ValueError, "Malformed signer"):
                 release.signer(self.signature(cert=value), self.cert)
-        for label in ["Signer #2", "Signer #1 #1", "Signer (v1) (v2)", "Signer [unknown]"]:
+        for label in ["Signer #2", "Signer #1 #1", "Signer #1 #2", "Signer #01", "Signer #x",
+                      "SignerX", "Unknown signer", "Signer " + "x" * 300, "Signer \x01bad"]:
             text = self.signature().replace("Signer #1 certificate SHA-256 digest:", label + " certificate SHA-256 digest:")
             with self.assertRaises(ValueError): release.signer(text, self.cert)
         duplicate = self.signature() + "Signer (minSdkVersion=28) certificate SHA-256 digest: " + self.cert + "\n"

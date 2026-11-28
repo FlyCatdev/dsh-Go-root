@@ -111,16 +111,16 @@ def signer(text, expected):
     require(fields, "Missing signer certificate SHA-256 line: " + detail + "; public_diagnostics=" +
             json.dumps(public_signer_diagnostics(text), sort_keys=True))
     require(len(fields) == 1, "Multiple signer certificate SHA-256 lines: " + detail)
-    # Support the legacy index and bounded parenthesized SDK-range labels, in either
-    # order. Diagnostic candidates and arbitrary subject text never become identities.
-    match = re.fullmatch(r"[ \t]*Signer(?P<label>(?:[ \t]+(?:#[0-9]+|\([A-Za-z0-9_=, .:+/-]{1,160}\))){0,2})"
-                         r"[ \t]+certificate[ \t]+SHA-256[ \t]+digest:[ \t]*(?P<digest>[^ \t\r\n]*)[ \t]*",
-                         fields[0][0], re.I | re.ASCII)
-    require(match is not None, "Unsupported signer certificate SHA-256 label: " + detail)
-    label = match["label"]
-    require(re.findall(r"#([0-9]+)", label) in ([], ["1"]) and label.count("(") <= 1,
-            "Ambiguous signer certificate SHA-256 label: " + detail)
-    actual = match["digest"]
+    line, end = fields[0]
+    label = line[:field.search(line).start()].strip(" \t")
+    # SDK labels are display text, not certificate identity. Do not guess their
+    # punctuation/order; the authoritative count and exact digest remain strict.
+    require(0 < len(label) <= 256 and all(32 <= ord(char) <= 126 or char == "\t" for char in label) and
+            re.match(r"Signer\b", label, re.I | re.ASCII), "Unsupported signer certificate SHA-256 label: " + detail)
+    indices = re.findall(r"#[ \t]*([0-9]+)\b", label)
+    require(label.count("#") == len(indices) and indices in ([], ["1"]),
+            "Ambiguous signer certificate SHA-256 index: " + detail)
+    actual = line[end:].strip(" \t")
     require(re.fullmatch(r"(?:[0-9a-fA-F]{64}|(?:[0-9a-fA-F]{2}:){31}[0-9a-fA-F]{2})", actual),
             "Malformed signer certificate SHA-256 digest: " + detail)
     require(actual.replace(":", "").lower() == expected, "Signing certificate SHA-256 mismatch: " + detail)
