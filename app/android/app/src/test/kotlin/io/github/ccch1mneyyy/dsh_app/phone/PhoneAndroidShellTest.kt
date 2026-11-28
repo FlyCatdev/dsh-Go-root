@@ -197,6 +197,53 @@ class PhoneAndroidShellTest {
         }
     }
 
+    @Test fun rootCommandsUseTheNativePromptAndShowTheirActualIdentity() {
+        Fixture().use { f ->
+            f.backend = "root"; f.uid = 0
+            val command = "printf root-check"
+            assertFalse(f.call(command).isError)
+            val prompt = f.asks.single()
+            assertTrue(prompt.sentence.contains("root"))
+            assertTrue(prompt.sentence.contains("UID 0"))
+            assertTrue(prompt.sentence.endsWith(command))
+            f.decision = Decision.DENY
+            assertTrue(f.call().isError)
+            assertEquals(1, f.dispatches)
+        }
+    }
+
+    @Test fun roundGrantsCannotCrossBackendsOrPrivilegeChanges() {
+        val transitions = listOf(
+            ("adb" to 2000) to ("root" to 0),
+            ("shizuku" to 2000) to ("root" to 0),
+            ("shizuku" to 2000) to ("shizuku" to 0),
+            ("root" to 0) to ("adb" to 2000),
+        )
+        for ((before, after) in transitions) Fixture().use { f ->
+            f.backend = before.first; f.uid = before.second
+            f.decision = Decision.ALLOW_APP_FOR_TASK
+            assertFalse(f.call().isError)
+            assertEquals(1, f.asks.size)
+            f.backend = after.first; f.uid = after.second
+            f.decision = Decision.DENY
+            assertTrue("$before -> $after", f.call().isError)
+            assertEquals(2, f.asks.size)
+            assertEquals(1, f.dispatches)
+        }
+    }
+
+    @Test fun rootRoundGrantRemainsScopedToTheCurrentTurn() {
+        Fixture().use { f ->
+            f.backend = "root"; f.uid = 0
+            f.decision = Decision.ALLOW_APP_FOR_TASK
+            repeat(2) { assertFalse(f.call().isError) }
+            assertEquals(1, f.asks.size)
+            f.tasks.endTask(); f.tasks.begin()
+            assertFalse(f.call().isError)
+            assertEquals(2, f.asks.size)
+        }
+    }
+
     @Test fun unavailableUserGateOrBackendDoesNotDispatch() {
         Fixture().use { f ->
             f.gateAvailable = false
@@ -241,11 +288,12 @@ class PhoneAndroidShellTest {
     }
 
     @Test fun backendAndActualUidMustBeRecognizedBeforeAsking() {
-        for ((backend, uid) in listOf("adb" to 2000, "shizuku" to 0, "shizuku" to 2000,
-                "adb" to 0, "adb" to 10000, "shizuku" to -1, "unknown" to 0)) Fixture().use { f ->
+        for ((backend, uid) in listOf("adb" to 2000, "shizuku" to 0, "shizuku" to 2000, "root" to 0,
+                "adb" to 0, "adb" to 10000, "shizuku" to -1, "root" to 2000, "root" to -1, "unknown" to 0)) Fixture().use { f ->
             f.backend = backend
             f.uid = uid
-            val valid = (backend == "adb" && uid == 2000) || (backend == "shizuku" && uid in setOf(0, 2000))
+            val valid = (backend == "adb" && uid == 2000) || (backend == "shizuku" && uid in setOf(0, 2000)) ||
+                (backend == "root" && uid == 0)
             assertEquals(!valid, f.call().isError)
             assertEquals(if (valid) 1 else 0, f.asks.size)
             assertEquals(if (valid) 1 else 0, f.dispatches)

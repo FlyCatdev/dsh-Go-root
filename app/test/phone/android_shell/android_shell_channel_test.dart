@@ -31,12 +31,40 @@ void main() {
     expect(status.limits['maxCommandBytes'], 2048);
   });
 
+  test('root status reports only a verified integer UID zero and never connects', () async {
+    final native = ShellNative(
+      status: shellStatus(enabled: true, backend: 'root', ready: true, uid: 0, reasonCode: null),
+    )..install();
+    final status = await channel.status();
+    expect(status.supported, isTrue);
+    expect(status.backend, AndroidShellBackend.root);
+    expect(status.ready, isTrue);
+    expect(status.uid, 0);
+    expect(native.calls.map((call) => call.method), ['androidShellStatus']);
+    for (final uid in <Object?>[null, -1, 2000, 10001, 0.0, '0', true]) {
+      final invalid = AndroidShellStatus.fromMap({...native.status, 'uid': uid});
+      expect(invalid.supported, isFalse);
+      expect(invalid.ready, isFalse);
+      expect(invalid.reasonCode, 'identityChanged');
+    }
+    expect(AndroidShellStatus.fromMap(shellStatus(backend: 'root')).supported, isTrue);
+  });
+
+  test('root selection and explicit connection never call pairing or Shizuku permission', () async {
+    final native = ShellNative()..install();
+    expect((await channel.configure(enabled: true, backend: AndroidShellBackend.root)).ok, isTrue);
+    expect((await channel.connect()).ok, isTrue);
+    expect(native.calls.map((call) => call.method), ['configureAndroidShell', 'androidShellConnect']);
+    expect(native.calls.first.arguments, {'enabled': true, 'backend': 'root'});
+    expect(native.calls.last.arguments, isEmpty);
+  });
+
   test('absent, malformed or unknown protocols fail closed without fallback', () {
     for (final value in <Map<Object?, Object?>>[
       {},
       {...shellStatus(), 'v': 2},
       {...shellStatus(), 'v': 1.0},
-      {...shellStatus(), 'backend': 'root'},
+      {...shellStatus(), 'backend': 'unknown-backend'},
       {...shellStatus(), 'enabled': 1},
       {...shellStatus(), 'ready': 'yes'},
     ]) {

@@ -1,7 +1,7 @@
 {
   "androidShellTitle": "Android Shell",
   "androidShellEntryHint": "Separate system-command channel, off by default",
-  "androidShellSubtitle": "Run Android system commands on this phone through Shizuku or self-ADB, not bash inside Ubuntu.",
+  "androidShellSubtitle": "Run Android system commands on this phone through Shizuku, self-ADB, or Root (su), not bash inside Ubuntu.",
   "androidShellEnable": "Allow Android Shell",
   "androidShellEnableHint": "A separate switch, independent of non-disruptive mode and screen confirmation. It only adds an Android command channel; Ubuntu tools such as bash and run_code keep working, and both can be used together.",
   "androidShellConfirmationNote": "Every command needs confirmation and may change system settings and files.",
@@ -81,5 +81,15 @@
   "androidShellErrorInvalidResponse": "No valid native status was received. Refresh or update the app.",
   "androidShellErrorStopped": "This round has ended or is paused. Turn it on again and retry.",
   "androidShellErrorStopFailed": "Stopping was not confirmed. Refresh the status and retry stopping.",
-  "androidShellErrorUnknown": "The outcome could not be confirmed. Verify it first; never automatically retry a dispatched command."
+  "androidShellErrorUnknown": "The outcome could not be confirmed. Verify it first; never automatically retry a dispatched command.",
+  "androidShellRoot": "Root (su)",
+  "androidShellRootConnect": "Connect and request Root",
+  "androidShellRootConnected": "Root connected",
+  "androidShellRootHint": "Start a separate command process directly through su, without ADB or Shizuku. Root is requested only after you press connect; commands still need native confirmation. Reconnect manually after a disconnect or restart.",
+  "androidShellRootRiskTitle": "Connect Android Root?",
+  "androidShellRootRiskBody": "Request Root from Magisk, KernelSU, or APatch, which may allow reading or changing system and other apps’ data. Connection authorization does not approve individual commands, and stopping cannot undo changes already made. There is no fallback to ADB or Shizuku.",
+  "androidShellRootRiskAction": "Request Root authorization",
+  "androidShellErrorRootNotConnected": "Root is not connected. Connect and authorize explicitly on this page. Root is never requested automatically and ADB is not used as a fallback.",
+  "androidShellErrorRootStartFailed": "The Root helper did not become ready. Check your Root manager and authorization, then connect manually.",
+  "androidShellErrorRootTimeout": "Root authorization or helper startup timed out. Check your manager and press connect again. The command did not run."
 }

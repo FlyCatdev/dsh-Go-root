@@ -30,8 +30,8 @@ internal class ShellLink(
         val response = call(mapOf("op" to "probe"))
         val actualUid = response["uid"] as? Int ?: return false
         val peer = response["instance"] as? String ?: return false
-        if (response["ok"] != true || response["revision"] != ShellProtocol.REVISION ||
-            !ShellProtocol.validUid(backend, actualUid) || peer.isBlank()) return false
+        if (response["ok"] != true || !ShellProtocol.validProbe(
+                backend, actualUid, response["revision"] as? String, peer, instance)) return false
         uid = actualUid
         instance = peer
         return true

@@ -198,6 +198,118 @@ void main() {
     expect(native.callsOf('requestShizukuPermission'), isEmpty);
   });
 
+  testWidgets('root selection and status reads never connect or request other channels', (tester) async {
+    final native = await _pump(tester);
+    await _tap(tester, 'android-shell-backend-root');
+    expect(native.callsOf('configureAndroidShell').single.arguments, {'enabled': false, 'backend': 'root'});
+    expect(native.callsOf('androidShellConnect'), isEmpty);
+    expect(native.callsOf('androidShellRequestPermission'), isEmpty);
+    expect(find.byKey(const ValueKey('android-shell-pair')), findsNothing);
+    expect(find.byKey(const ValueKey('android-shell-authorize')), findsNothing);
+    native.status = shellStatus(enabled: true, backend: 'root', reasonCode: 'rootNotConnected');
+    await tester.tap(find.text(appL10n.androidShellRefresh));
+    await tester.pumpAndSettle();
+    native.calls.clear();
+    await leaveAndResume(tester);
+    expect(native.calls.map((call) => call.method), everyElement('androidShellStatus'));
+    expect(native.callsOf('androidShellConnect'), isEmpty);
+    expect(find.byKey(const ValueKey('android-shell-connect-root')), findsOneWidget);
+    await openPhoneFold(tester, 'android-shell-details');
+    expect(find.text(appL10n.androidShellPairingGuide), findsNothing);
+    expect(find.text(appL10n.androidShellAuthorizeHint), findsNothing);
+  });
+
+  testWidgets('root connect needs its own high-risk confirmation before native setup', (tester) async {
+    final native = ShellNative(
+      status: shellStatus(enabled: true, backend: 'root', reasonCode: 'rootNotConnected'),
+    );
+    await _pump(tester, native: native);
+    native.onCall = (call) {
+      if (call.method == 'androidShellStatus') return native.status;
+      if (call.method == 'androidShellConnect') {
+        native.status = shellStatus(enabled: true, backend: 'root', ready: true, uid: 0, reasonCode: null);
+        return {'ok': true};
+      }
+      return {'ok': true};
+    };
+    await _tap(tester, 'android-shell-connect-root');
+    final notice = tester.widget<RiskNoticeSheet>(find.byType(RiskNoticeSheet)).notice;
+    expect(notice.id, 'phone.android-shell.root');
+    expect(notice.level, RiskLevel.high);
+    expect(notice.body, appL10n.androidShellRootRiskBody);
+    expect(native.callsOf('androidShellConnect'), isEmpty);
+    await _tap(tester, 'risk-confirm');
+    expect(native.callsOf('androidShellConnect'), hasLength(1));
+    expect(native.callsOf('androidShellConnect').single.arguments, isEmpty);
+    expect(native.callsOf('androidShellPair'), isEmpty);
+    expect(native.callsOf('androidShellRequestPermission'), isEmpty);
+    expect(find.byKey(const ValueKey('android-shell-connect-root')), findsNothing);
+    await openPhoneFold(tester, 'android-shell-details');
+    expect(find.text('0'), findsOneWidget);
+    expect(find.text(appL10n.androidShellRootConnected), findsOneWidget);
+    expect(find.text(appL10n.androidShellAdbHint), findsNothing);
+  });
+
+  testWidgets('dismissing root confirmation never starts a privileged helper', (tester) async {
+    final native = await _pump(
+      tester,
+      native: ShellNative(
+        status: shellStatus(enabled: true, backend: 'root', reasonCode: 'rootNotConnected'),
+      ),
+    );
+    await _tap(tester, 'android-shell-connect-root');
+    await tester.tap(find.descendant(of: find.byType(SheetHeader), matching: find.byType(SheetIconButton)));
+    await tester.pumpAndSettle();
+    expect(native.callsOf('androidShellConnect'), isEmpty);
+    expect(native.callsOf('androidShellRequestPermission'), isEmpty);
+    expect(native.callsOf('androidShellPair'), isEmpty);
+  });
+
+  testWidgets('stop invalidates an open root risk prompt before setup dispatch', (tester) async {
+    final native = await _pump(
+      tester,
+      native: ShellNative(
+        status: shellStatus(enabled: true, backend: 'root', reasonCode: 'rootNotConnected'),
+      ),
+    );
+    await _tap(tester, 'android-shell-connect-root');
+    tester.widget<ListPageRow>(find.byKey(const ValueKey('android-shell-stop'))).onTap!();
+    await tester.pumpAndSettle();
+    expect(native.callsOf('androidShellStop'), hasLength(1));
+    await _tap(tester, 'risk-confirm');
+    expect(native.callsOf('androidShellConnect'), isEmpty);
+    expect(find.byKey(const ValueKey('android-shell-operation-error')), findsNothing);
+  });
+
+  testWidgets('root stop remains available during manager authorization and ignores late reply', (tester) async {
+    final pending = Completer<Object?>();
+    final native = ShellNative(
+      status: shellStatus(enabled: true, backend: 'root', reasonCode: 'rootNotConnected'),
+    );
+    await _pump(tester, native: native);
+    native.onCall = (call) {
+      if (call.method == 'androidShellConnect') return pending.future;
+      if (call.method == 'androidShellStatus') return native.status;
+      if (call.method == 'androidShellStop') return true;
+      return {'ok': true};
+    };
+    await _tap(tester, 'android-shell-connect-root');
+    await _tap(tester, 'risk-confirm');
+    expect(_switch(tester).onChanged, isNull);
+    await _tap(tester, 'android-shell-stop');
+    pending.complete({'ok': false, 'errorCode': 'rootTimeout'});
+    await settlePhone(tester);
+    expect(native.callsOf('androidShellConnect'), hasLength(1));
+    expect(native.callsOf('androidShellStop'), hasLength(1));
+    expect(find.byKey(const ValueKey('android-shell-operation-error')), findsNothing);
+  });
+
+  test('root errors use specific recovery text', () {
+    expect(androidShellErrorText(appL10n, 'rootNotConnected'), appL10n.androidShellErrorRootNotConnected);
+    expect(androidShellErrorText(appL10n, 'rootStartFailed'), appL10n.androidShellErrorRootStartFailed);
+    expect(androidShellErrorText(appL10n, 'rootTimeout'), appL10n.androidShellErrorRootTimeout);
+  });
+
   testWidgets('pairing and connection forms separate ports and discard the code', (tester) async {
     final native = await _pump(
       tester,

@@ -27,8 +27,13 @@ object ShellProtocol {
     fun validUid(backend: String, uid: Int): Boolean = when (backend) {
         "adb" -> uid == 2000
         "shizuku" -> uid == 2000 || uid == 0
+        "root" -> uid == 0
         else -> false
     }
+
+    fun validProbe(backend: String, uid: Int, revision: String?, instance: String?, previous: String?): Boolean =
+        revision == REVISION && validUid(backend, uid) && !instance.isNullOrBlank() &&
+            (previous == null || previous == instance)
 
     fun failure(code: String, started: Boolean = false): Map<String, Any?> = mapOf(
         "ok" to false, "started" to started, "errorCode" to code,

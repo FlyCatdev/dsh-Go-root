@@ -38,6 +38,9 @@ String androidShellErrorText(L10n l10n, String code) => switch (code) {
   'nativeUnavailable' => l10n.androidShellErrorNativeUnavailable,
   'invalidResponse' => l10n.androidShellErrorInvalidResponse,
   'stopFailed' => l10n.androidShellErrorStopFailed,
+  'rootNotConnected' => l10n.androidShellErrorRootNotConnected,
+  'rootStartFailed' => l10n.androidShellErrorRootStartFailed,
+  'rootTimeout' => l10n.androidShellErrorRootTimeout,
   _ => l10n.androidShellErrorUnknown,
 };
 
@@ -132,6 +135,30 @@ class _AndroidShellPageState extends ConsumerState<AndroidShellPage> {
   Future<void> _authorize() =>
       _run(() async => AndroidShellResult(await _channel.requestPermission(), errorCode: 'permissionRequired'));
 
+  Future<void> _connectRoot() => _run(() async {
+    final operation = _operation;
+    final l10n = context.l10n;
+    final accepted = await confirmRisk(
+      context,
+      RiskNotice(
+        id: 'phone.android-shell.root',
+        level: RiskLevel.high,
+        title: l10n.androidShellRootRiskTitle,
+        body: l10n.androidShellRootRiskBody,
+        action: l10n.androidShellRootRiskAction,
+      ),
+    );
+    if (!mounted || operation != _operation) {
+      return const AndroidShellResult(false, errorCode: 'cancelled');
+    }
+    if (!accepted) return const AndroidShellResult(true);
+    final phone = ref.read(phoneProvider);
+    if (!phone.loaded || !phone.status.enabled || !_status.enabled || _status.backend != AndroidShellBackend.root) {
+      return const AndroidShellResult(false, errorCode: 'disabled');
+    }
+    return _channel.connect();
+  });
+
   Future<void> _adbInput({required bool pairing}) async {
     if (_busy || _stopping) return;
     final input = await showAppDialog<_AdbInput>(
@@ -175,6 +202,8 @@ class _AndroidShellPageState extends ConsumerState<AndroidShellPage> {
     final timeout = _status.limits['maxTimeoutMs'];
     final output = _status.limits['maxOutputBytes'];
     final shizuku = _status.backend == AndroidShellBackend.shizuku;
+    final root = _status.backend == AndroidShellBackend.root;
+    final adb = _status.backend == AndroidShellBackend.adb;
     final authorize = ListPageRow(
       key: const ValueKey('android-shell-authorize'),
       title: l10n.androidShellAuthorize,
@@ -253,7 +282,11 @@ class _AndroidShellPageState extends ConsumerState<AndroidShellPage> {
                 child: ListPageRow(
                   key: ValueKey('android-shell-backend-${backend.name}'),
                   leading: Icon(_status.backend == backend ? AppIcons.radioOn : AppIcons.radioOff),
-                  title: backend == AndroidShellBackend.shizuku ? 'Shizuku' : l10n.androidShellAdb,
+                  title: switch (backend) {
+                    AndroidShellBackend.shizuku => 'Shizuku',
+                    AndroidShellBackend.adb => l10n.androidShellAdb,
+                    AndroidShellBackend.root => l10n.androidShellRoot,
+                  },
                   onTap: !canSetup || _status.backend == backend
                       ? null
                       : () => unawaited(_run(() => _channel.configure(enabled: _status.enabled, backend: backend))),
@@ -263,19 +296,36 @@ class _AndroidShellPageState extends ConsumerState<AndroidShellPage> {
         ),
         if (shizuku && !_status.shizuku.granted)
           ListPageCard(margin: _margin, children: [authorize])
-        else if (!shizuku && !_status.adb.paired)
+        else if (adb && !_status.adb.paired)
           ListPageCard(margin: _margin, children: pairing),
-        if (!_status.ready && (shizuku ? _status.shizuku.granted : _status.adb.paired))
+        if (root) PhoneNote(tone: NoteTone.warn, text: l10n.androidShellRootHint),
+        if (!_status.ready && (root || (shizuku ? _status.shizuku.granted : _status.adb.paired)))
           ListPageCard(
             margin: _margin,
             children: [
               ListPageRow(
-                key: ValueKey(shizuku ? 'android-shell-connect-shizuku' : 'android-shell-connect'),
-                title: shizuku ? l10n.androidShellConnectChannel : l10n.androidShellConnect,
+                key: ValueKey(
+                  root
+                      ? 'android-shell-connect-root'
+                      : shizuku
+                      ? 'android-shell-connect-shizuku'
+                      : 'android-shell-connect',
+                ),
+                title: root
+                    ? l10n.androidShellRootConnect
+                    : shizuku
+                    ? l10n.androidShellConnectChannel
+                    : l10n.androidShellConnect,
                 titleMaxLines: 2,
                 subtitle: !_status.enabled ? l10n.androidShellErrorDisabled : null,
                 onTap: canSetup && _status.enabled
-                    ? () => unawaited(shizuku ? _run(_channel.connect) : _adbInput(pairing: false))
+                    ? () => unawaited(
+                        root
+                            ? _connectRoot()
+                            : shizuku
+                            ? _run(_channel.connect)
+                            : _adbInput(pairing: false),
+                      )
                     : null,
               ),
             ],
@@ -299,7 +349,7 @@ class _AndroidShellPageState extends ConsumerState<AndroidShellPage> {
           children: [
             PhoneNote(text: l10n.androidShellSubtitle),
             PhoneNote(text: l10n.androidShellEnableHint),
-            PhoneNote(text: shizuku ? l10n.androidShellShizukuHint : l10n.androidShellAdbHint),
+            if (!root) PhoneNote(text: shizuku ? l10n.androidShellShizukuHint : l10n.androidShellAdbHint),
             ListPageCard(
               margin: _margin,
               children: [
@@ -322,14 +372,15 @@ class _AndroidShellPageState extends ConsumerState<AndroidShellPage> {
                   _fact(l10n.androidShellRunning, _status.shizuku.running),
                   _fact(l10n.androidShellGranted, _status.shizuku.granted),
                   if (_status.shizuku.granted) authorize,
-                ] else ...[
+                ] else if (adb) ...[
                   _fact(l10n.androidShellPaired, _status.adb.paired),
                   _fact(l10n.androidShellConnected, _status.adb.connected),
                   if (_status.adb.paired) ...pairing,
-                ],
+                ] else
+                  _fact(l10n.androidShellRootConnected, _status.ready),
               ],
             ),
-            PhoneNote(text: shizuku ? l10n.androidShellAuthorizeHint : l10n.androidShellPairingGuide),
+            if (!root) PhoneNote(text: shizuku ? l10n.androidShellAuthorizeHint : l10n.androidShellPairingGuide),
             PhoneNote(text: l10n.androidShellStopHint),
           ],
         ),

@@ -1634,7 +1634,7 @@ class L10nZh extends L10n {
   String get androidShellEntryHint => '独立的系统命令通道，默认关闭';
 
   @override
-  String get androidShellSubtitle => '通过 Shizuku 或自连 ADB 在这台手机上执行 Android 系统命令，不是 Ubuntu 里的 bash。';
+  String get androidShellSubtitle => '通过 Shizuku、自连 ADB 或 Root（su）在这台手机上执行 Android 系统命令，不是 Ubuntu 里的 bash。';
 
   @override
   String get androidShellEnable => '允许 Android Shell';
@@ -1829,6 +1829,37 @@ class L10nZh extends L10n {
 
   @override
   String get androidShellErrorUnknown => '未能确认操作结果。先核实结果；已派发的命令不要自动重试。';
+
+  @override
+  String get androidShellRoot => 'Root（su）';
+
+  @override
+  String get androidShellRootConnect => '连接并申请 Root 授权';
+
+  @override
+  String get androidShellRootConnected => 'Root 已连接';
+
+  @override
+  String get androidShellRootHint => '直接通过 su 启动独立的命令进程，不依赖 ADB 或 Shizuku。只在点连接后申请 Root；每条命令仍需原生确认。断线或重启后须手动重连。';
+
+  @override
+  String get androidShellRootRiskTitle => '连接 Android Root？';
+
+  @override
+  String get androidShellRootRiskBody =>
+      '将向 Magisk、KernelSU 或 APatch 申请 Root，可能获得读取或修改系统及其他应用数据的权限。连接授权不代替逐条命令确认，停止也不能撤销已发生的修改。不使用 ADB 或 Shizuku 作为失败兜底。';
+
+  @override
+  String get androidShellRootRiskAction => '请求 Root 授权';
+
+  @override
+  String get androidShellErrorRootNotConnected => 'Root 尚未连接，请在此页明确连接并授权。不会自动申请 Root 或改走 ADB。';
+
+  @override
+  String get androidShellErrorRootStartFailed => 'Root 辅助进程未能就绪。请检查 Root 管理器和授权，再手动连接。';
+
+  @override
+  String get androidShellErrorRootTimeout => 'Root 授权或辅助进程启动超时。请检查管理器后重新点连接；命令未执行。';
 
   @override
   String get androidBackgroundProtectionTitle => '增强保活';

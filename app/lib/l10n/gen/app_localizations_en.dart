@@ -1715,7 +1715,7 @@ class L10nEn extends L10n {
 
   @override
   String get androidShellSubtitle =>
-      'Run Android system commands on this phone through Shizuku or self-ADB, not bash inside Ubuntu.';
+      'Run Android system commands on this phone through Shizuku, self-ADB, or Root (su), not bash inside Ubuntu.';
 
   @override
   String get androidShellEnable => 'Allow Android Shell';
@@ -1927,6 +1927,41 @@ class L10nEn extends L10n {
   @override
   String get androidShellErrorUnknown =>
       'The outcome could not be confirmed. Verify it first; never automatically retry a dispatched command.';
+
+  @override
+  String get androidShellRoot => 'Root (su)';
+
+  @override
+  String get androidShellRootConnect => 'Connect and request Root';
+
+  @override
+  String get androidShellRootConnected => 'Root connected';
+
+  @override
+  String get androidShellRootHint =>
+      'Start a separate command process directly through su, without ADB or Shizuku. Root is requested only after you press connect; commands still need native confirmation. Reconnect manually after a disconnect or restart.';
+
+  @override
+  String get androidShellRootRiskTitle => 'Connect Android Root?';
+
+  @override
+  String get androidShellRootRiskBody =>
+      'Request Root from Magisk, KernelSU, or APatch, which may allow reading or changing system and other apps’ data. Connection authorization does not approve individual commands, and stopping cannot undo changes already made. There is no fallback to ADB or Shizuku.';
+
+  @override
+  String get androidShellRootRiskAction => 'Request Root authorization';
+
+  @override
+  String get androidShellErrorRootNotConnected =>
+      'Root is not connected. Connect and authorize explicitly on this page. Root is never requested automatically and ADB is not used as a fallback.';
+
+  @override
+  String get androidShellErrorRootStartFailed =>
+      'The Root helper did not become ready. Check your Root manager and authorization, then connect manually.';
+
+  @override
+  String get androidShellErrorRootTimeout =>
+      'Root authorization or helper startup timed out. Check your manager and press connect again. The command did not run.';
 
   @override
   String get androidBackgroundProtectionTitle => 'Enhanced background protection';

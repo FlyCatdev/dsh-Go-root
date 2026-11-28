@@ -3095,7 +3095,7 @@ abstract class L10n {
   /// No description provided for @androidShellSubtitle.
   ///
   /// In zh, this message translates to:
-  /// **'通过 Shizuku 或自连 ADB 在这台手机上执行 Android 系统命令，不是 Ubuntu 里的 bash。'**
+  /// **'通过 Shizuku、自连 ADB 或 Root（su）在这台手机上执行 Android 系统命令，不是 Ubuntu 里的 bash。'**
   String get androidShellSubtitle;
 
   /// No description provided for @androidShellEnable.
@@ -3475,6 +3475,66 @@ abstract class L10n {
   /// In zh, this message translates to:
   /// **'未能确认操作结果。先核实结果；已派发的命令不要自动重试。'**
   String get androidShellErrorUnknown;
+
+  /// No description provided for @androidShellRoot.
+  ///
+  /// In zh, this message translates to:
+  /// **'Root（su）'**
+  String get androidShellRoot;
+
+  /// No description provided for @androidShellRootConnect.
+  ///
+  /// In zh, this message translates to:
+  /// **'连接并申请 Root 授权'**
+  String get androidShellRootConnect;
+
+  /// No description provided for @androidShellRootConnected.
+  ///
+  /// In zh, this message translates to:
+  /// **'Root 已连接'**
+  String get androidShellRootConnected;
+
+  /// No description provided for @androidShellRootHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'直接通过 su 启动独立的命令进程，不依赖 ADB 或 Shizuku。只在点连接后申请 Root；每条命令仍需原生确认。断线或重启后须手动重连。'**
+  String get androidShellRootHint;
+
+  /// No description provided for @androidShellRootRiskTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'连接 Android Root？'**
+  String get androidShellRootRiskTitle;
+
+  /// No description provided for @androidShellRootRiskBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'将向 Magisk、KernelSU 或 APatch 申请 Root，可能获得读取或修改系统及其他应用数据的权限。连接授权不代替逐条命令确认，停止也不能撤销已发生的修改。不使用 ADB 或 Shizuku 作为失败兜底。'**
+  String get androidShellRootRiskBody;
+
+  /// No description provided for @androidShellRootRiskAction.
+  ///
+  /// In zh, this message translates to:
+  /// **'请求 Root 授权'**
+  String get androidShellRootRiskAction;
+
+  /// No description provided for @androidShellErrorRootNotConnected.
+  ///
+  /// In zh, this message translates to:
+  /// **'Root 尚未连接，请在此页明确连接并授权。不会自动申请 Root 或改走 ADB。'**
+  String get androidShellErrorRootNotConnected;
+
+  /// No description provided for @androidShellErrorRootStartFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'Root 辅助进程未能就绪。请检查 Root 管理器和授权，再手动连接。'**
+  String get androidShellErrorRootStartFailed;
+
+  /// No description provided for @androidShellErrorRootTimeout.
+  ///
+  /// In zh, this message translates to:
+  /// **'Root 授权或辅助进程启动超时。请检查管理器后重新点连接；命令未执行。'**
+  String get androidShellErrorRootTimeout;
 
   /// No description provided for @androidBackgroundProtectionTitle.
   ///

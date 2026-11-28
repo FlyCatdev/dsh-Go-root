@@ -9,11 +9,13 @@ int? _nonNegativeInt(Object? value) => value is int && value >= 0 ? value : null
 
 enum AndroidShellBackend {
   shizuku,
-  adb;
+  adb,
+  root;
 
   static AndroidShellBackend? parse(Object? value) => switch (value) {
     'shizuku' => shizuku,
     'adb' => adb,
+    'root' => root,
     _ => null,
   };
 }
@@ -65,6 +67,9 @@ class AndroidShellStatus {
     final backend = AndroidShellBackend.parse(value['backend']);
     if (backend == null || value['enabled'] is! bool || value['ready'] is! bool) {
       return const AndroidShellStatus.unavailable('invalidResponse');
+    }
+    if (backend == AndroidShellBackend.root && value['ready'] == true && (value['uid'] is! int || value['uid'] != 0)) {
+      return const AndroidShellStatus.unavailable('identityChanged');
     }
     final limits = _map(value['limits']);
     return AndroidShellStatus(

@@ -62,6 +62,7 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
     private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "dsh-phone-plugin").apply { isDaemon = true } }
     private val controlIo = Executors.newSingleThreadExecutor { r -> Thread(r, "dsh-phone-control").apply { isDaemon = true } }
     @Volatile private var promptOwner = Any()
+    @Volatile private var shellSetupOwner = Any()
     @Volatile private var attached = false
     @Volatile private var skillClient: PhoneSkillDrafts.Client? = null
     private class SkillInspection(val client: PhoneSkillDrafts.Client, val epoch: Long,
@@ -108,6 +109,8 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        shellSetupOwner = Any()
+        control.shell.cancelPendingRootSetup()
         control.selfCheck.stop(promptOwner)
         attached = false
         companion.detach()
@@ -144,6 +147,8 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
     override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) = onAttachedToActivity(binding)
 
     override fun onDetachedFromActivity() {
+        shellSetupOwner = Any()
+        control.shell.cancelPendingRootSetup()
         control.preview.removeConsumer(previewOwner)
         activity?.removeOnNewIntentListener(this)
         control.prompts.attachActivity(promptOwner, null)
@@ -205,7 +210,7 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                 val args = call.arguments as? Map<*, *>
                 val enabled = args?.get("enabled") as? Boolean
                 val backend = args?.get("backend") as? String
-                if (args?.keys != setOf("enabled", "backend") || enabled == null || backend !in setOf("shizuku", "adb")) {
+                if (args?.keys != setOf("enabled", "backend") || enabled == null || backend !in setOf("shizuku", "adb", "root")) {
                     result.success(mapOf("ok" to false, "errorCode" to "invalidArguments"))
                 } else if (enabled && !control.isEnabled()) {
                     result.success(mapOf("ok" to false, "errorCode" to "disabled"))
@@ -226,7 +231,20 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                 val port = args?.get("port") as? Int
                 if (call.arguments != null && (args == null || args.keys.any { it != "port" } ||
                     args["port"] != null && port == null)) result.success(mapOf("ok" to false, "errorCode" to "invalidArguments"))
-                else async(result) { control.shell.connect(port) }
+                else {
+                    val rootSelected = control.shell.isRootSelected()
+                    val host = activity?.activity
+                    val owner = shellSetupOwner
+                    // The root-manager dialog may pause us, so foreground is admission-only.
+                    val rootAdmitted = rootSelected && attached && control.isEnabled() &&
+                        host != null && AppVisibility.isResumed(host)
+                    async(result) {
+                        control.shell.connect(port, allowRootStart = rootAdmitted) {
+                            !rootSelected || (attached && shellSetupOwner === owner &&
+                                activity?.activity === host && control.isEnabled())
+                        }
+                    }
+                }
             }
             "androidShellStop" -> { control.shell.cancelAll(); result.success(true) }
             "acknowledgeTaskInterruption" -> async(result) {
