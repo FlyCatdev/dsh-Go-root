@@ -42,6 +42,8 @@ gh workflow run android-root-apk.yml --ref main -f publish=false
 
 The build uses the CI versions of Flutter 3.47.7, Node 24.22.1, JDK 17, and Gradle 9.3.1. It resolves locked Flutter dependencies, actually generates/checks localization and guides, and prepares the standard Gradle wrapper. It builds the full arm64 runtime with `runtime/build-runtime.sh arm64-v8a` and checks it with `tooling/check_runtime_bundle.py arm64`. The standard APK entry retains its JNI, tawcroot, and version checks; no empty runtime bypass is used.
 
+GitHub runners set `UBUNTU_MIRROR`, `UBUNTU_ARCHIVE_AMD64`, and `UBUNTU_ARCHIVE_ARM64` to official Ubuntu origins to avoid timeouts to the default mirror. Fixed versions, SHA-256 checks, signed InRelease metadata, and deb hashes remain enforced. Without overrides local builds keep their original mirrors, and the bundled device-side source configuration is unchanged.
+
 versionName comes from source without the `+1` placeholder; the standard build script generates versionCode from its build clock instead of fixing it at 1. Root workflow runs are serialized rather than publishing concurrently.
 
 The **root-apk-arm64** artifact contains exactly:

@@ -23,6 +23,33 @@ class RootApkReleaseTest(unittest.TestCase):
         self.environment.start()
         self.addCleanup(self.environment.stop)
 
+    def test_github_ubuntu_origins_override_without_changing_default_pins(self):
+        root = Path(__file__).resolve().parents[1]
+        source = (root / "runtime/build-runtime.sh").read_text()
+        defaults = {
+            "UBUNTU_MIRROR": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cdimage/ubuntu-base/releases/24.04/release",
+            "UBUNTU_ARCHIVE_AMD64": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu",
+            "UBUNTU_ARCHIVE_ARM64": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports",
+        }
+        official = {
+            "UBUNTU_MIRROR": "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release",
+            "UBUNTU_ARCHIVE_AMD64": "https://archive.ubuntu.com/ubuntu",
+            "UBUNTU_ARCHIVE_ARM64": "https://ports.ubuntu.com/ubuntu-ports",
+        }
+        assignments = []
+        for name in defaults:
+            lines = [line for line in source.splitlines() if line.startswith(name + "=")]
+            self.assertEqual(1, len(lines))
+            assignments.extend(lines)
+        command = "\n".join(assignments) + '\nprintf "%s\\n" "$UBUNTU_MIRROR" "$UBUNTU_ARCHIVE_AMD64" "$UBUNTU_ARCHIVE_ARM64"'
+        for environment, expected in [({}, defaults), (official, official)]:
+            result = subprocess.run(["bash", "-c", command], env=environment, capture_output=True, text=True, check=True)
+            self.assertEqual(list(expected.values()), result.stdout.splitlines())
+        self.assertIn("[ubuntu-base-24.04.5-base-arm64.tar.gz]=a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2", source)
+        workflow = (root / ".github/workflows/android-root-apk.yml").read_text()
+        for name, value in official.items():
+            self.assertIn(name + ": " + value, workflow)
+
     def test_only_personal_root_versions_are_accepted(self):
         with tempfile.TemporaryDirectory() as directory:
             pubspec = Path(directory) / "pubspec.yaml"

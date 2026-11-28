@@ -42,6 +42,8 @@ gh workflow run android-root-apk.yml --ref main -f publish=false
 
 构建使用 CI 对应的 Flutter 3.47.7、Node 24.22.1、JDK 17 和 Gradle 9.3.1，先按锁文件获取 Flutter 插件，真正运行 l10n/指南生成与检查，再准备标准 Gradle wrapper。完整 arm64 runtime 由 `runtime/build-runtime.sh arm64-v8a` 构建并经 `tooling/check_runtime_bundle.py arm64` 检查，随后标准 APK 入口继续执行 JNI、tawcroot 和版本检查，没有用空运行时绕过 release 检查。
 
+GitHub runner 通过 `UBUNTU_MIRROR`、`UBUNTU_ARCHIVE_AMD64`、`UBUNTU_ARCHIVE_ARM64` 使用官方 Ubuntu 下载源，避免其到默认镜像的连接超时；固定版本、SHA-256、InRelease 签名和 deb 哈希校验不变。未设置覆盖时，本地构建仍使用原默认镜像，设备内的源配置不受影响。
+
 versionName 取源版本，不带 `+1`；versionCode 由标准构建脚本按构建时钟生成，不固定成 1。工作流串行运行，不让两个 Root 构建同时发布。
 
 artifact 名称为 **root-apk-arm64**，包含且仅包含：

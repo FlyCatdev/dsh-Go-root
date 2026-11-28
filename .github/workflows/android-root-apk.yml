@@ -21,6 +21,10 @@ env:
   NODE_VERSION: 24.22.1
   GRADLE_VERSION: 9.3.1
   DSH_MAVEN_MIRRORS: 0
+  # GitHub-hosted runners use the same pinned Ubuntu bytes from their official origins.
+  UBUNTU_MIRROR: https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release
+  UBUNTU_ARCHIVE_AMD64: https://archive.ubuntu.com/ubuntu
+  UBUNTU_ARCHIVE_ARM64: https://ports.ubuntu.com/ubuntu-ports
   TZ: Asia/Shanghai
 
 jobs:
