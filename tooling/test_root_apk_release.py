@@ -84,7 +84,7 @@ class RootApkReleaseTest(unittest.TestCase):
 
     def signature(self, cert=None, dn="CN=Personal Root"):
         return "\n".join(["Verified using " + v + " scheme (test): true" for v in ["v1", "v2", "v3"]]) + \
-            "\nSigner #1 certificate DN: " + dn + "\nSigner #1 certificate SHA-256 digest: " + (cert or self.cert) + "\n"
+            "\nNumber of signers: 1\nSigner #1 certificate DN: " + dn + "\nSigner #1 certificate SHA-256 digest: " + (cert or self.cert) + "\n"
 
     def test_signatures_require_all_schemes_and_pinned_non_debug_certificate(self):
         self.assertEqual(self.cert, release.signer(self.signature(), self.cert))
@@ -126,7 +126,7 @@ class RootApkReleaseTest(unittest.TestCase):
             self.assertNotIn("SYNTHETIC_PASSWORD_NOT_FOR_ARGV", captured.getvalue())
 
     def test_signer_diagnostics_distinguish_missing_multiple_and_wrong_hash(self):
-        changed = self.signature().replace("certificate SHA-256 digest:", "certificate SHA-256 fingerprint:") + "Number of signers: 1\n"
+        changed = self.signature().replace("certificate SHA-256 digest:", "certificate SHA-256 fingerprint:")
         with self.assertRaisesRegex(ValueError, "Missing signer.*parsed_count=0") as missing:
             release.signer(changed, self.cert)
         self.assertIn(self.cert, str(missing.exception))
@@ -147,8 +147,7 @@ class RootApkReleaseTest(unittest.TestCase):
         text += "password=NEVER_ECHO_THIS\nSigner #1 public key SHA-256 digest: " + "d" * 64 + "\n"
         for number in range(1, 10):
             text += "  Signer #" + str(number) + " certificate SHA-256 fingerprint: " + format(number, "064x") + "\n"
-            text += "Number of signers: " + str(number) + "\n"
-        diagnostics = release.public_signer_diagnostics(text)
+        diagnostics = release.public_signer_diagnostics(text + "".join("Number of signers: " + str(n) + "\n" for n in range(2, 10)))
         self.assertEqual(4, len(diagnostics["certificate_candidates"]))
         self.assertEqual(["1", "2", "3", "4"], diagnostics["number_of_signers"])
         self.assertTrue(all(row["indented"] for row in diagnostics["certificate_candidates"]))
@@ -159,18 +158,72 @@ class RootApkReleaseTest(unittest.TestCase):
             self.assertNotIn(forbidden, message)
         self.assertLess(len(message), 1800)
 
-    def test_signer_diagnostics_do_not_change_original_acceptance(self):
+    def test_signer_case_and_hex_normalization_keep_the_pin_strict(self):
         self.assertEqual(self.cert, release.signer(self.signature(), self.cert.upper()))
         colon = ":".join(self.cert[index:index + 2] for index in range(0, len(self.cert), 2))
         self.assertEqual(self.cert, release.signer(self.signature(cert=colon), self.cert))
-        with self.assertRaisesRegex(ValueError, "Missing signer"):
-            release.signer(self.signature().replace("Signer #1", " signer #1"), self.cert)
+        self.assertEqual(self.cert, release.signer(self.signature().replace("Signer #1", " signer #1"), self.cert))
 
     def test_invalid_digest_diagnostic_does_not_dump_unbounded_hex(self):
-        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch") as error:
+        with self.assertRaisesRegex(ValueError, "Malformed signer") as error:
             release.signer(self.signature(cert="a" * 10000), self.cert)
         self.assertIn("invalid digest length 10000", str(error.exception))
         self.assertLess(len(str(error.exception)), 300)
+
+    def test_strict_sdk_signer_decorations_are_supported_as_synthetic_formats(self):
+        # These are grammar fixtures, not a claim about the missing real SDK header.
+        labels = ["Signer", "Signer #1", "Signer (minSdkVersion=28, maxSdkVersion=2147483647)",
+                  "Signer #1 (v3.1)", "Signer (minSdkVersion=24, maxSdkVersion=27) #1"]
+        for label in labels:
+            text = self.signature().replace("Signer #1 certificate SHA-256 digest:", label + " certificate SHA-256 digest:")
+            self.assertEqual(self.cert, release.signer(text, self.cert))
+        formatted = self.signature().replace("Signer #1 certificate SHA-256 digest:", "  sIgNeR\t(minSdkVersion: 28, maxSdkVersion: 35)\t#1\tCeRtIfIcAtE\tSHA-256\tdIgEsT:")
+        self.assertEqual(self.cert, release.signer(formatted, self.cert))
+
+    def test_signer_count_declaration_must_be_unique_and_exactly_one(self):
+        for text in [self.signature().replace("Number of signers: 1\n", ""),
+                     self.signature().replace("Number of signers: 1", "Number of signers: 2"),
+                     self.signature().replace("Number of signers: 1", "Number of signers: 01"),
+                     self.signature() + "Number of signers: 1\n"]:
+            with self.assertRaisesRegex(ValueError, "exactly one declared"):
+                release.signer(text, self.cert)
+
+    def test_non_certificate_fields_and_injected_dn_cannot_supply_the_pin(self):
+        prefix = self.signature().split("Signer #1 certificate DN:", 1)[0]
+        for role in ["public key", "certificate DN: CN=subject", "certificate subject", "certificate issuer", "certificate lineage", "Source Stamp Signer certificate"]:
+            with self.assertRaises(ValueError):
+                release.signer(prefix + "Signer #1 " + role + " SHA-256 digest: " + self.cert + "\n", self.cert)
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            release.signer(self.signature(cert="c" * 64, dn="CN=injected certificate SHA-256 digest: " + self.cert), self.cert)
+        forged = self.signature(cert="c" * 64, dn="CN=injected\nSigner #1 certificate SHA-256 digest: " + self.cert)
+        with self.assertRaisesRegex(ValueError, "Multiple signer"):
+            release.signer(forged, self.cert)
+        unknown_real = prefix + "Unknown SDK label certificate SHA-256 digest: " + "c" * 64 + "\nSigner #1 certificate SHA-256 digest: " + self.cert + "\n"
+        with self.assertRaisesRegex(ValueError, "Multiple signer"):
+            release.signer(unknown_real, self.cert)
+
+    def test_decorated_non_signer_contexts_never_supply_the_pinned_certificate(self):
+        contexts = ["publicKey", "public-key", "public key", "sourceStamp", "source-stamp", "source_stamp",
+                    "distinguished name", "distinguishedName", "distinguished-name", "subject", "issuer", "lineage", "DN"]
+        for context in contexts:
+            text = self.signature().replace("Signer #1 certificate SHA-256 digest:", "Signer #1 (" + context + ") certificate SHA-256 digest:")
+            with self.assertRaisesRegex(ValueError, "Missing signer"):
+                release.signer(text, self.cert)
+            self.assertEqual([], release.public_signer_diagnostics(text)["certificate_candidates"])
+
+    def test_malformed_digest_and_ambiguous_signer_labels_remain_rejected(self):
+        for value in ["b" * 63, "b" * 65, "g" * 64, "b" * 32 + ":" + "b" * 32]:
+            with self.assertRaisesRegex(ValueError, "Malformed signer"):
+                release.signer(self.signature(cert=value), self.cert)
+        for label in ["Signer #2", "Signer #1 #1", "Signer (v1) (v2)", "Signer [unknown]"]:
+            text = self.signature().replace("Signer #1 certificate SHA-256 digest:", label + " certificate SHA-256 digest:")
+            with self.assertRaises(ValueError): release.signer(text, self.cert)
+        duplicate = self.signature() + "Signer (minSdkVersion=28) certificate SHA-256 digest: " + self.cert + "\n"
+        with self.assertRaisesRegex(ValueError, "Multiple signer"):
+            release.signer(duplicate, self.cert)
+        same_line = self.signature().replace("Signer #1 certificate SHA-256 digest:", "Signer (certificate SHA-256 digest: " + self.cert + ") certificate SHA-256 digest:")
+        with self.assertRaisesRegex(ValueError, "Multiple signer"):
+            release.signer(same_line, self.cert)
 
     def test_ci_must_be_the_exact_main_push_and_latest_matching_run(self):
         good = {"databaseId": 10, "headSha": self.sha, "event": "push", "headBranch": "main", "status": "completed", "conclusion": "success"}

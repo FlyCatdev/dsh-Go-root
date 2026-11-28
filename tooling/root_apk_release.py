@@ -61,6 +61,14 @@ def badging(text, version):
     return code
 
 
+def excluded_certificate_context(line):
+    # SDK spelling may use spaces, hyphens, underscores or camelCase. These roles
+    # are never the current signer certificate, even if their field includes a pin.
+    normalized = re.sub(r"[^a-z]", "", line.lower())
+    return bool(re.search(r"\bDN\b", line, re.I)) or any(
+        role in normalized for role in ("publickey", "sourcestamp", "distinguishedname", "certificatedn", "subject", "issuer", "lineage"))
+
+
 def public_signer_diagnostics(text):
     # These are diagnostic candidates only, never accepted signer identities. Do not echo
     # certificate DN/subject/issuer, arbitrary SDK text, or anything except public digests.
@@ -68,7 +76,7 @@ def public_signer_diagnostics(text):
     for number, line in enumerate(text.splitlines(), 1):
         if not re.search(r"certificate.*SHA[- ]?256", line, re.I):
             continue
-        if re.search(r"certificate\s+(?:DN|subject|issuer)\b|public key", line, re.I):
+        if excluded_certificate_context(line):
             continue
         hashes = re.findall(r"(?<![0-9a-fA-F])(?:[0-9a-fA-F]{64}|(?:[0-9a-fA-F]{2}:){31}[0-9a-fA-F]{2})(?![0-9a-fA-F])", line)
         for value in hashes[:1]:
@@ -88,15 +96,34 @@ def signer(text, expected):
         require(re.search(r"^Verified using " + scheme + r" scheme[^\n]*:\s*true\s*$", text, re.M),
                 "APK must verify with v1, v2 and v3 signatures")
     require(not re.search(r"CN\s*=\s*\"?Android Debug\"?(?:\s*[,\n]|\s*$)", text, re.I), "Android Debug certificate is forbidden")
-    certs = re.findall(r"^Signer #[0-9]+ certificate SHA-256 digest:\s*([0-9a-fA-F:]+)\s*$", text, re.M)
     expected = expected.lower()
-    observed = [value.replace(":", "").lower() for value in certs]
-    public = [value if len(value) == 64 else "<invalid digest length " + str(len(value)) + ">" for value in observed[:4]]
-    detail = "parsed_count=" + str(len(certs)) + "; expected_sha256=" + expected + "; observed_sha256=" + json.dumps(public)
-    require(certs, "Missing signer certificate SHA-256 line: " + detail + "; public_diagnostics=" +
+    announced = re.findall(r"^[ \t]*Number of signers:[ \t]*([0-9]{1,6})[ \t]*$", text, re.M | re.I)
+    require(announced == ["1"], "Expected exactly one declared APK signer: declarations=" + json.dumps(announced[:4]))
+    field = re.compile(r"certificate[ \t]+SHA[- ]?256[ \t]+digest:[ \t]*", re.I)
+    # Count actual digest-field lines before validating their labels: an injected accepted
+    # label cannot conceal a second real certificate with a different/unrecognized label.
+    fields = [(line, found.end()) for line in text.splitlines()
+              if not excluded_certificate_context(line)
+              for found in field.finditer(line)]
+    displayed = [line[end:].strip().replace(":", "").lower() for line, end in fields[:4]]
+    public = [value if CERT.fullmatch(value) else "<invalid digest length " + str(len(value)) + ">" for value in displayed]
+    detail = "parsed_count=" + str(len(fields)) + "; expected_sha256=" + expected + "; observed_sha256=" + json.dumps(public)
+    require(fields, "Missing signer certificate SHA-256 line: " + detail + "; public_diagnostics=" +
             json.dumps(public_signer_diagnostics(text), sort_keys=True))
-    require(len(certs) == 1, "Multiple signer certificate SHA-256 lines: " + detail)
-    require(observed[0] == expected, "Signing certificate SHA-256 mismatch: " + detail)
+    require(len(fields) == 1, "Multiple signer certificate SHA-256 lines: " + detail)
+    # Support the legacy index and bounded parenthesized SDK-range labels, in either
+    # order. Diagnostic candidates and arbitrary subject text never become identities.
+    match = re.fullmatch(r"[ \t]*Signer(?P<label>(?:[ \t]+(?:#[0-9]+|\([A-Za-z0-9_=, .:+/-]{1,160}\))){0,2})"
+                         r"[ \t]+certificate[ \t]+SHA-256[ \t]+digest:[ \t]*(?P<digest>[^ \t\r\n]*)[ \t]*",
+                         fields[0][0], re.I | re.ASCII)
+    require(match is not None, "Unsupported signer certificate SHA-256 label: " + detail)
+    label = match["label"]
+    require(re.findall(r"#([0-9]+)", label) in ([], ["1"]) and label.count("(") <= 1,
+            "Ambiguous signer certificate SHA-256 label: " + detail)
+    actual = match["digest"]
+    require(re.fullmatch(r"(?:[0-9a-fA-F]{64}|(?:[0-9a-fA-F]{2}:){31}[0-9a-fA-F]{2})", actual),
+            "Malformed signer certificate SHA-256 digest: " + detail)
+    require(actual.replace(":", "").lower() == expected, "Signing certificate SHA-256 mismatch: " + detail)
     return expected
 
 
