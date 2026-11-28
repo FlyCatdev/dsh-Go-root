@@ -112,6 +112,7 @@ class ProcessLaunchGuardTest {
     private val nativeLanguages = cLanguages + setOf("kt", "java")
     private val diagnosticJavaOwner = "app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/diagnostics/SystemImeLogcat.kt"
     private val updateJavaOwner = "app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/update/privileged/SelfUpdateInstallerService.kt"
+    private val rootShellJavaOwner = "app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/ShellRootBackend.kt"
     private val allowedNative = setOf(
         "app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/DshProcess.kt",
         // The explicit root channel's `su -c <fixed command>` (argv from RootCommands): also a
@@ -124,6 +125,8 @@ class ProcessLaunchGuardTest {
         diagnosticJavaOwner,
         // Only the standard fixed-argv self-update command, separately constrained below.
         updateJavaOwner,
+        // Explicit root setup uses the Java fd-closing launcher; its one trusted argv site is checked below.
+        rootShellJavaOwner,
     )
     private val localHelper = "app/lib/remote/ssh/remote_shell.dart"
 
@@ -277,6 +280,22 @@ class ProcessLaunchGuardTest {
             .take(expected.size).map { it.text })
         assertTrue(source.contains("environment().clear()"))
         assertTrue(source.contains("redirectErrorStream(true)"))
+    }
+
+    @Test fun rootShellOwnerOnlyLaunchesTheTrustedSetupArgv() {
+        val root = repository()
+        val source = File(root, rootShellJavaOwner).readText()
+        val calls = nativeCalls(source, "kt")
+        assertEquals(listOf("ProcessBuilder"), calls.map { it.text })
+        val expected = listOf("ProcessBuilder", "(", "it", ")", ".", "start", "(", ")")
+        assertEquals(expected, Code(source.substring(calls.single().offset), "kt").read()
+            .take(expected.size).map { it.text })
+        val commandCall = listOf("launch", "(", "command", "(", ")", ")")
+        assertTrue(Code(source, "kt").read().map { it.text }.windowed(commandCall.size).any { it == commandCall })
+        val controller = File(root, "app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/AndroidShellController.kt").readText()
+        val trustedArgv = Code("shellRootCommand(info.sourceDir, info.splitSourceDirs?.toList().orEmpty())", "kt")
+            .read().map { it.text }
+        assertTrue(Code(controller, "kt").read().map { it.text }.windowed(trustedArgv.size).any { it == trustedArgv })
     }
 
     @Test fun productionDartCannotLaunchOrConstructTheLocalTestShell() {
