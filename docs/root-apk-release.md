@@ -53,7 +53,7 @@ artifact 名称为 **root-apk-arm64**，包含且仅包含：
 - `build-metadata.json`：构建 SHA、包名/版本、ABI、APK 哈希、公开证书指纹及未做真机验证的标记
 - `signing-certificate.txt`：公开证书指纹说明，不含私钥
 
-上传前必须核实 `.test` 包名、测试桌面名、源版本、非占位构建号和仅 arm64 ABI；`apksigner verify -v --min-sdk-version 21 --print-certs` 的 v1/v2/v3 必须全部 true，且唯一证书匹配仓库变量、不能是 Android Debug。
+上传前必须核实 `.test` 包名、测试桌面名、源版本、非占位构建号和仅 arm64 ABI。使用同一 Android SDK 自带的 Google `apksig` 验证 API（最低检查平台 21）验证 APK，要求整体校验和 v1/v2/v3 全部通过，并从验证结果取得唯一的当前签名证书 DER。程序计算其 SHA-256 与仓库变量精确比对，拒绝 Android Debug 证书；证书身份不再依赖 CLI 显示标签或语言格式。此过程只读取 APK 内公开证书，不读取签名私钥。
 
 ## 发布（显式可选）
 

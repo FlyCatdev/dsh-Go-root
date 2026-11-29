@@ -53,7 +53,7 @@ The **root-apk-arm64** artifact contains exactly:
 - `build-metadata.json`: built SHA, package/version, ABI, APK hash, public certificate fingerprint, and the fact that device validation is still pending
 - `signing-certificate.txt`: public fingerprint notice, not a private key
 
-Before upload, checks require the `.test` package, test launcher label, source version, non-placeholder code, and arm64-only ABI. `apksigner verify -v --min-sdk-version 21 --print-certs` must verify v1/v2/v3, with a single signer matching the repository variable and no Android Debug certificate.
+Before upload, checks require the `.test` package, test launcher label, source version, non-placeholder code, and arm64-only ABI. Google's `apksig` verification API from the same Android SDK checks the APK with minimum checked platform 21. Overall verification and v1/v2/v3 must succeed; the verifier must return exactly one current signer certificate DER. Its canonical SHA-256 must exactly match the repository variable, and Android Debug certificates are rejected. Certificate identity does not depend on CLI display labels or locale. Only the APK's public certificate is read, never the signing private key.
 
 ## Publish (explicitly optional)
 

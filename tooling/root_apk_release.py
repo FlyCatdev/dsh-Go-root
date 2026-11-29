@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Public-artifact checks for the personal Root side APK; never handles signing secrets."""
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -61,70 +62,41 @@ def badging(text, version):
     return code
 
 
-def excluded_certificate_context(line):
-    # SDK spelling may use spaces, hyphens, underscores or camelCase. These roles
-    # are never the current signer certificate, even if their field includes a pin.
-    normalized = re.sub(r"[^a-z]", "", line.lower())
-    return bool(re.search(r"\bDN\b", line, re.I)) or any(
-        role in normalized for role in ("publickey", "sourcestamp", "distinguishedname", "certificatedn", "subject", "issuer", "lineage"))
-
-
-def public_signer_diagnostics(text):
-    # These are diagnostic candidates only, never accepted signer identities. Do not echo
-    # certificate DN/subject/issuer, arbitrary SDK text, or anything except public digests.
-    candidates = []
-    for number, line in enumerate(text.splitlines(), 1):
-        if not re.search(r"certificate.*SHA[- ]?256", line, re.I):
-            continue
-        if excluded_certificate_context(line):
-            continue
-        hashes = re.findall(r"(?<![0-9a-fA-F])(?:[0-9a-fA-F]{64}|(?:[0-9a-fA-F]{2}:){31}[0-9a-fA-F]{2})(?![0-9a-fA-F])", line)
-        for value in hashes[:1]:
-            candidates.append({"line": number, "sha256": value.replace(":", "").lower(),
-                               "digest_label": bool(re.search(r"\bdigest\b", line, re.I)),
-                               "fingerprint_label": bool(re.search(r"\bfingerprint\b", line, re.I)),
-                               "indented": bool(line[:1].isspace())})
-        if len(candidates) == 4:
-            break
-    counts = re.findall(r"^\s*Number of signers:\s*([0-9]{1,6})\s*$", text, re.M | re.I)[:4]
-    return {"certificate_candidates": candidates, "number_of_signers": counts}
-
-
-def signer(text, expected):
+def signer(record, expected):
     require(CERT.fullmatch(expected) is not None, "ROOT_ANDROID_CERT_SHA256 must be 64 hex digits without colons")
-    for scheme in ("v1", "v2", "v3"):
-        require(re.search(r"^Verified using " + scheme + r" scheme[^\n]*:\s*true\s*$", text, re.M),
-                "APK must verify with v1, v2 and v3 signatures")
-    require(not re.search(r"CN\s*=\s*\"?Android Debug\"?(?:\s*[,\n]|\s*$)", text, re.I), "Android Debug certificate is forbidden")
-    expected = expected.lower()
-    announced = re.findall(r"^[ \t]*Number of signers:[ \t]*([0-9]{1,6})[ \t]*$", text, re.M | re.I)
-    require(announced == ["1"], "Expected exactly one declared APK signer: declarations=" + json.dumps(announced[:4]))
-    field = re.compile(r"certificate[ \t]+SHA[- ]?256[ \t]+digest:[ \t]*", re.I)
-    # Count actual digest-field lines before validating their labels: an injected accepted
-    # label cannot conceal a second real certificate with a different/unrecognized label.
-    fields = [(line, found.end()) for line in text.splitlines()
-              if not excluded_certificate_context(line)
-              for found in field.finditer(line)]
-    displayed = [line[end:].strip().replace(":", "").lower() for line, end in fields[:4]]
-    public = [value if CERT.fullmatch(value) else "<invalid digest length " + str(len(value)) + ">" for value in displayed]
-    detail = "parsed_count=" + str(len(fields)) + "; expected_sha256=" + expected + "; observed_sha256=" + json.dumps(public)
-    require(fields, "Missing signer certificate SHA-256 line: " + detail + "; public_diagnostics=" +
-            json.dumps(public_signer_diagnostics(text), sort_keys=True))
-    require(len(fields) == 1, "Multiple signer certificate SHA-256 lines: " + detail)
-    line, end = fields[0]
-    label = line[:field.search(line).start()].strip(" \t")
-    # SDK labels are display text, not certificate identity. Do not guess their
-    # punctuation/order; the authoritative count and exact digest remain strict.
-    require(0 < len(label) <= 256 and all(32 <= ord(char) <= 126 or char == "\t" for char in label) and
-            re.match(r"Signer\b", label, re.I | re.ASCII), "Unsupported signer certificate SHA-256 label: " + detail)
-    indices = re.findall(r"#[ \t]*([0-9]+)\b", label)
-    require(label.count("#") == len(indices) and indices in ([], ["1"]),
-            "Ambiguous signer certificate SHA-256 index: " + detail)
-    actual = line[end:].strip(" \t")
-    require(re.fullmatch(r"(?:[0-9a-fA-F]{64}|(?:[0-9a-fA-F]{2}:){31}[0-9a-fA-F]{2})", actual),
-            "Malformed signer certificate SHA-256 digest: " + detail)
-    require(actual.replace(":", "").lower() == expected, "Signing certificate SHA-256 mismatch: " + detail)
-    return expected
+    keys = {"schema", "verified", "v1", "v2", "v3", "signer_count", "certificate_der_base64", "android_debug"}
+    require(type(record) is dict and set(record) == keys and type(record["schema"]) is int and record["schema"] == 1,
+            "Invalid canonical certificate verifier schema")
+    require(all(type(record[key]) is bool for key in ["verified", "v1", "v2", "v3", "android_debug"]),
+            "Canonical verifier flags must be booleans")
+    require(record["verified"] and record["v1"] and record["v2"] and record["v3"],
+            "APK must verify with v1, v2 and v3 signatures")
+    require(type(record["signer_count"]) is int and record["signer_count"] == 1,
+            "Expected exactly one current signer certificate")
+    require(not record["android_debug"], "Android Debug certificate is forbidden")
+    encoded = record["certificate_der_base64"]
+    require(type(encoded) is str and encoded, "Missing current signer certificate DER")
+    try:
+        der = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise ValueError("Invalid current signer certificate Base64") from None
+    require(der and base64.b64encode(der).decode("ascii") == encoded, "Noncanonical or empty signer certificate encoding")
+    actual = hashlib.sha256(der).hexdigest()
+    require(actual == expected.lower(), "Signing certificate SHA-256 mismatch: expected_sha256=" + expected.lower() +
+            "; observed_sha256=" + actual)
+    return actual
+
+
+def canonical_certificate(apksigner, apk):
+    sdk_jar = Path(apksigner).resolve().parent / "lib/apksigner.jar"
+    source = Path(__file__).with_name("RootApkCertificateVerifier.java")
+    require(sdk_jar.is_file() and source.is_file(), "Canonical SDK certificate verifier inputs are missing")
+    try:
+        output = run(["java", "--class-path", str(sdk_jar), str(source), str(apk)])
+        return json.loads(output)
+    except (subprocess.SubprocessError, ValueError):
+        # Never print DER, SDK stdout, certificate DN or exception details.
+        raise ValueError("Canonical SDK certificate verification failed") from None
 
 
 def stage(args):
@@ -132,7 +104,7 @@ def stage(args):
     version = source_version(args.pubspec)
     require(run(["git", "rev-parse", "HEAD"]).strip() == args.sha, "Checkout is not the built SHA")
     code = badging(run([args.aapt2, "dump", "badging", args.apk]), version)
-    cert = signer(run([args.apksigner, "verify", "-v", "--min-sdk-version", "21", "--print-certs", args.apk]), args.cert)
+    cert = signer(canonical_certificate(args.apksigner, args.apk), args.cert)
     with zipfile.ZipFile(args.apk) as archive:
         names = archive.namelist()
         abis = {name.split("/")[1] for name in names if name.startswith("lib/") and len(name.split("/")) > 2}
