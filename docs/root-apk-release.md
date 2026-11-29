@@ -1,4 +1,4 @@
-# 个人 Root arm64 测试 APK
+# 个人 Root arm64 原包名 APK
 
 [English](root-apk-release.en.md)
 
@@ -6,15 +6,17 @@
 
 ## 包与安全边界
 
-- 使用标准入口 `tooling/build-apk.sh --side --no-companion -f arm64`，release 模式、仅 arm64。
-- 包名为 `io.github.ccch1mneyyy.dsh_app.test`，桌面名称 **DSH Go 测试**，与原 App 并存且数据独立，不覆盖原 App，也不会自动导入其对话和配置。
+- 使用标准入口 `tooling/build-apk.sh --no-companion --no-star -f arm64`，release 模式、仅 arm64。
+- 从 `1.4.1-root.2` 起使用原包名 `io.github.ccch1mneyyy.dsh_app`，桌面名称 **DSH Go**，不再使用 `--side`。它与官方 App 的 appId 相同，因此不能并存；但个人签名与官方不同，不能原地覆盖官方安装。相同 appId 不等于相同签名。
 - 不包含授权的 companion 人物包，不使用上游生产签名、Cloudflare/R2 或 beta 通道令牌，不调用正式分发脚本。
-- 可选 Root 必须由用户在设置中明确连接、由 root 管理器授权。安装成独立包后需要对它单独授权；已有原 App 的授权不等于新包已获授权。
+- 本任务只构建、校验并发布新 APK，**手机暂时不动**：工作流不安装、不卸载、不清数据、不迁移。未来安装后应由用户核对 root 管理器授权；可选 Root 仍须在设置中明确连接。
 - 编译/CI 通过不等于 APatch、KernelSU、Magisk 真机验证通过；授权、取消、停止和进程清理仍需真机验证。
 
 ## 固定个人签名（由仓库所有者配置）
 
-连续版本必须使用同一把个人签名密钥。私钥及备份保存在仓库外，不要提交、贴入 Issue、日志或聊天。丢失或更换密钥通常无法直接覆盖安装旧测试包；卸载会丢失它自己的数据。 如果设备已经安装了同包名、不同签名的其他测试包，也不能直接覆盖；先备份其数据，再由用户决定如何处理，工作流不会自动卸载。
+连续的个人原包名 Root 版本必须使用同一把固定个人签名密钥。此密钥/证书不是官方生产签名；本次不更换密钥或 pin，也不提供签名绕过。私钥及备份保存在仓库外，不要提交、贴入 Issue、日志或聊天。
+
+**任何卸载之前，必须先完成安全外部备份并核验恢复方案。** 备份要移出当前 App 的私有存储、独立保管，而不只是移出 Git 仓库。 当前开发用 DSH 环境包含签名密钥、本地数据、对话、工作区和访问配置；卸载/清数据可能将它们一起删除。不要在确认这些内容可恢复前卸载原 App。此任务不执行安装、卸载或迁移，后续替换需要单独明确决定。
 
 在仓库 **Settings → Secrets and variables → Actions** 配置：
 
@@ -31,7 +33,7 @@
 ## 构建
 
 1. 将审核后的 Root 改动与构建配置合入自己的 `main`，让正常 **CI** 对该次 main push 运行。
-2. 源版本必须为 `X.Y.Z-root.N+1`，如 `1.4.1-root.1+1`。先修改源版本和双语指南 README，再运行项目生成器；不要手改生成结果。每次发布升 `root.N`，不要覆盖同一个版本。
+2. 源版本必须为 `X.Y.Z-root.N+1`，如本次 `1.4.1-root.2+1`。先修改源版本和双语指南 README，再运行项目生成器；不要手改生成结果。每次发布升 `root.N`，不要覆盖同一个版本。
 3. 在 Actions 选择 **Android Root APK → Run workflow → main**。`publish` 默认 **false**，只构建并保存 artifact。
 
 也可手动运行：
@@ -53,7 +55,7 @@ artifact 名称为 **root-apk-arm64**，包含且仅包含：
 - `build-metadata.json`：构建 SHA、包名/版本、ABI、APK 哈希、公开证书指纹及未做真机验证的标记
 - `signing-certificate.txt`：公开证书指纹说明，不含私钥
 
-上传前必须核实 `.test` 包名、测试桌面名、源版本、非占位构建号和仅 arm64 ABI。使用同一 Android SDK 自带的 Google `apksig` 验证 API（最低检查平台 21）验证 APK，要求整体校验和 v1/v2/v3 全部通过，并从验证结果取得唯一的当前签名证书 DER。程序计算其 SHA-256 与仓库变量精确比对，拒绝 Android Debug 证书；证书身份不再依赖 CLI 显示标签或语言格式。此过程只读取 APK 内公开证书，不读取签名私钥。
+上传前必须核实原包名 `io.github.ccch1mneyyy.dsh_app`、桌面名 **DSH Go**、`side_build=false`、源版本、非占位构建号和仅 arm64 ABI。使用同一 Android SDK 自带的 Google `apksig` 验证 API（最低检查平台 21）验证 APK，要求整体校验和 v1/v2/v3 全部通过，并从验证结果取得唯一的当前签名证书 DER。程序计算其 SHA-256 与仓库变量精确比对，拒绝 Android Debug 证书；证书身份不再依赖 CLI 显示标签或语言格式。此过程只读取 APK 内公开证书，不读取签名私钥。
 
 ## 发布（显式可选）
 
@@ -78,6 +80,8 @@ python3 -m unittest discover -s tooling -p 'test_root_apk_release.py'
 
 ## 安装与后续更新
 
-从本 fork 的 Releases 下载 Root APK，核对 `SHA256SUMS` 和个人证书指纹后，手动安装/更新测试包。后续 Root 版本保持相同包名和个人签名，正常覆盖测试包并保留其数据。
+当前仅生成原包名 APK，**不会自动替换手机上的官方 App**。未来若决定安装，先核对 `SHA256SUMS` 和固定个人证书指纹；由于个人签名与官方不同，不能直接覆盖，必须先完成前述备份/恢复核验，再单独决定手机上的处理步骤。不要关闭或绕过 Android 签名校验。
 
-**测试包内的现有更新器仍指向上游。** 它可能下载上游正式 APK，后者安装为原 App，而不是更新 Root 测试包。本次没有更改更新源；Root 测试包请始终从本 fork Releases 手动更新，不要误以为上游更新器管理了这个个人分支。
+后续我们的原包名 Root 版本保持相同 appId 与固定个人签名，可更新我们自己的原包名安装；不代表可以覆盖官方签名安装。已发布的 `v1.4.1-root.1` 并存版不会被覆盖：它的包名是 `.test`；若手机已装，它仍是独立应用，不由本次原包名 APK 更新，也不会自动迁移其数据。
+
+**现有更新器仍指向上游。** 官方不同签名的 APK 不能更新这个个人签名版本。本次没有更改更新源；请从本 fork Releases 手动取得未来原包名 Root 更新，并核对同一证书，不要尝试签名绕过。

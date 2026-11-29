@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish a new personal Root prerelease after exact-SHA main CI succeeds
+        description: Publish an original-package personal Root prerelease after exact-SHA main CI succeeds
         type: boolean
         required: true
         default: false
@@ -196,10 +196,10 @@ jobs:
                   stream.write(name + '=' + escaped + '\n')
           print('Private personal signing inputs prepared; no values displayed.')
           PY
-      - name: Build signed separate arm64 Root APK
+      - name: Build signed original-package arm64 Root APK
         env:
           GRADLE_OPTS: -Dorg.gradle.configuration-cache=false -Dorg.gradle.caching=false
-        run: tooling/build-apk.sh --side --no-companion -f arm64
+        run: tooling/build-apk.sh --no-companion --no-star -f arm64
       - name: Verify package, version, ABI and all signing schemes
         env:
           ROOT_ANDROID_CERT_SHA256: ${{ vars.ROOT_ANDROID_CERT_SHA256 }}

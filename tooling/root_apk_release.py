@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Public-artifact checks for the personal Root side APK; never handles signing secrets."""
+"""Public-artifact checks for the personal Root original-package APK; never handles signing secrets."""
 import argparse
 import base64
 import hashlib
@@ -14,8 +14,8 @@ import tempfile
 import zipfile
 
 REPOSITORY = "FlyCatdev/dsh-Go-root"
-PACKAGE = "io.github.ccch1mneyyy.dsh_app.test"
-LABEL = "DSH Go 测试"
+PACKAGE = "io.github.ccch1mneyyy.dsh_app"
+LABEL = "DSH Go"
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-root\.[1-9][0-9]*")
 SHA = re.compile(r"[0-9a-f]{40}")
 CERT = re.compile(r"[0-9a-fA-F]{64}")
@@ -53,12 +53,12 @@ def run(args, timeout=120):
 def badging(text, version):
     first = next((line for line in text.splitlines() if line.startswith("package:")), "")
     values = dict(re.findall(r"(\w+)='([^']*)'", first))
-    require(values.get("name") == PACKAGE, "APK is not the separate .test application")
+    require(values.get("name") == PACKAGE, "APK is not the required original-package application")
     require(values.get("versionName") == version, "APK version differs from source version")
     require(values.get("versionCode", "").isdigit(), "Missing APK versionCode")
     code = int(values["versionCode"])
     require(1 < code <= 2_100_000_000, "Invalid or placeholder APK versionCode")
-    require("application-label:'" + LABEL + "'" in text.splitlines(), "Unexpected side-build launcher label")
+    require("application-label:'" + LABEL + "'" in text.splitlines(), "Unexpected original-package launcher label")
     return code
 
 
@@ -119,11 +119,11 @@ def stage(args):
                 "version": version, "tag": "v" + version, "version_code": code, "package": PACKAGE,
                 "label": LABEL, "abi": "arm64-v8a", "apk": name, "sha256": digest(target),
                 "bytes": target.stat().st_size, "certificate_sha256": cert, "signature_schemes": ["v1", "v2", "v3"],
-                "side_build": True, "companion_pack": False, "device_root_validated": False,
+                "side_build": False, "companion_pack": False, "device_root_validated": False,
                 "workflow_run": os.environ.get("GITHUB_RUN_ID")}
     (output / "build-metadata.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n")
     (output / "SHA256SUMS").write_text(metadata["sha256"] + "  " + name + "\n")
-    (output / "signing-certificate.txt").write_text("SHA-256: " + cert + "\nPersonal Root side-build certificate; not the upstream release key.\n")
+    (output / "signing-certificate.txt").write_text("SHA-256: " + cert + "\nPersonal Root original-package certificate; different from the upstream release key.\n")
     print(json.dumps({"apk": name, "version": version, "version_code": code, "source_sha": args.sha}, ensure_ascii=False))
 
 
@@ -170,10 +170,11 @@ def publish(args):
     require(version == args.version == source_version("app/pubspec.yaml"), "Artifact, source and build-output versions differ")
     name = "dsh-go-" + version + "-arm64.apk"
     expected = {"repository": REPOSITORY, "ref": args.ref, "source_sha": args.sha, "package": PACKAGE,
-                "tag": "v" + version, "apk": name, "label": LABEL, "abi": "arm64-v8a", "side_build": True,
+                "tag": "v" + version, "apk": name, "label": LABEL, "abi": "arm64-v8a", "side_build": False,
                 "companion_pack": False, "device_root_validated": False, "signature_schemes": ["v1", "v2", "v3"],
                 "certificate_sha256": args.cert.lower(), "workflow_run": run_id}
-    require(all(data.get(key) == value for key, value in expected.items()), "Artifact identity or certificate metadata mismatch")
+    require(data.get("side_build") is False and all(data.get(key) == value for key, value in expected.items()),
+            "Artifact identity or certificate metadata mismatch")
     assets = [name, "SHA256SUMS", "build-metadata.json", "signing-certificate.txt"]
     require({path.name for path in folder.iterdir()} == set(assets), "Unexpected or missing artifact files")
     require(all((folder / item).is_file() and not (folder / item).is_symlink() for item in assets), "Artifact files must be regular files")
@@ -196,12 +197,18 @@ def publish(args):
         "source_sha": args.sha, "certificate_sha256": args.cert.lower(),
     }, sort_keys=True, separators=(",", ":"))
     owned_tag(prefix, tag, args.sha, message)
-    notes = ("个人 Root 测试版 / Personal Root prerelease\n\n"
-             "Side package: `" + PACKAGE + "` (DSH Go 测试), separate data; does not replace the original App.\n\n"
-             "APK was signed with this fork's fixed personal key, not the upstream key. "
+    notes = ("个人 Root 原包名预发布版 / Personal Root original-package prerelease\n\n"
+             "Original package: `" + PACKAGE + "` (DSH Go). It has the same application ID as the official App, "
+             "but a different personal signing key: it cannot coexist with or update the official installation in place.\n\n"
+             "This task only builds/publishes an APK. No phone installation, uninstallation or migration is performed. "
+             "Before considering ANY uninstall, securely back up outside this App and verify recovery of conversations, local data, "
+             "configuration and signing keys in the current DSH environment. Do not bypass signature verification.\n\n"
+             "Future original-package Root versions use this same personal key. The root.1 side package (.test), "
+             "if installed, remains separate and is not updated by this APK. "
              "Root authorization and cleanup still require real-device validation. "
              "No licensed companion pack or production/beta publishing credentials are included.\n\n"
-             "Manual updates: download future Root APKs from this fork's Releases. The in-app updater still points upstream.\n\n"
+             "Manual updates: use this fork's Releases. The updater still points upstream; an official "
+             "different-signature APK cannot update this personal build.\n\n"
              "Built commit: `" + args.sha + "`\nCertificate SHA-256: `" + args.cert.lower() + "`\n")
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="root-release-notes-", suffix=".md",
                                      dir=os.environ.get("RUNNER_TEMP"), delete=False) as stream:

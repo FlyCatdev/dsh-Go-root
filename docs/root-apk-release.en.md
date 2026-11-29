@@ -1,4 +1,4 @@
-# Personal Root arm64 test APK
+# Personal Root arm64 original-package APK
 
 [中文](root-apk-release.md)
 
@@ -6,15 +6,17 @@ This applies only to personal prereleases in **FlyCatdev/dsh-Go-root**, not upst
 
 ## Package and safety boundaries
 
-- Uses the standard `tooling/build-apk.sh --side --no-companion -f arm64` entry: release mode, arm64 only.
-- Application ID: `io.github.ccch1mneyyy.dsh_app.test`; launcher label: **DSH Go 测试**. It installs alongside the original App with separate data, does not replace it, and does not automatically import its conversations or settings.
+- Uses the standard `tooling/build-apk.sh --no-companion --no-star -f arm64` entry: release mode, arm64 only.
+- Starting with `1.4.1-root.2`, application ID is the original `io.github.ccch1mneyyy.dsh_app`, launcher label **DSH Go**, without `--side`. It cannot coexist with the official App because the appId is identical. Its personal signing identity is different, so it cannot update the official installation in place. Same appId does not mean same signing key.
 - Excludes the licensed companion pack. No upstream production key, Cloudflare/R2 credentials, beta token, or production distribution script is used.
-- Optional Root requires explicit connection in settings and root-manager authorization. This separate package requires its own grant; authorization for the original App does not authorize this one.
+- This task only builds, verifies, and publishes an APK: **the phone is left untouched**. The workflow never installs, uninstalls, clears data, or migrates anything. For any future installation the user must check root-manager authorization; optional Root still requires explicit connection in settings.
 - A successful build/CI run does not establish APatch, KernelSU, or Magisk device compatibility. Authorization, cancellation, stopping, and process cleanup still need device testing.
 
 ## Fixed personal signing identity (repository-owner setup)
 
-Use the same personal signing key across versions. Store the private key and backups outside the repository; never commit it or paste it into issues, logs, or chat. Losing/changing the key normally prevents updating an existing test installation in place; uninstalling loses that test App's data. An already installed test App with the same package but a different signing key also cannot be updated in place: back up its data and let the user decide how to proceed. This workflow never uninstalls it automatically.
+Keep the same fixed personal signing key across our original-package Root versions. It is not the official production key/certificate; this change neither replaces the key/pin nor bypasses signature checks. Keep private keys/backups outside the repository and out of issues, logs, or chat.
+
+**Complete a secure external backup and verify the recovery plan BEFORE ANY uninstall.** Keep backups outside the current App's private storage, not merely outside the Git repository. The current development DSH environment contains signing keys, local data, conversations, workspaces, and access configuration; uninstalling/clearing data may delete them together. Do not uninstall the original App until those contents are recoverable. Installation, uninstallation, and migration are outside this task and require a separate explicit decision.
 
 Configure these under **Settings → Secrets and variables → Actions**:
 
@@ -31,7 +33,7 @@ These are not upstream signing credentials. The workflow checks that settings ex
 ## Build
 
 1. Merge reviewed Root code and build configuration into your own `main`, allowing normal **CI** to run for that main push.
-2. Source version must be `X.Y.Z-root.N+1`, for example `1.4.1-root.1+1`. Update the source version and bilingual guide READMEs, then run the real project generators; do not edit generated outputs. Increment `root.N` for each release rather than replacing an existing version.
+2. Source version must be `X.Y.Z-root.N+1`, for this release, `1.4.1-root.2+1`. Update the source version and bilingual guide READMEs, then run the real project generators; do not edit generated outputs. Increment `root.N` for each release rather than replacing an existing version.
 3. In Actions choose **Android Root APK → Run workflow → main**. `publish` defaults to **false**, producing only a build artifact.
 
 CLI equivalent:
@@ -53,7 +55,7 @@ The **root-apk-arm64** artifact contains exactly:
 - `build-metadata.json`: built SHA, package/version, ABI, APK hash, public certificate fingerprint, and the fact that device validation is still pending
 - `signing-certificate.txt`: public fingerprint notice, not a private key
 
-Before upload, checks require the `.test` package, test launcher label, source version, non-placeholder code, and arm64-only ABI. Google's `apksig` verification API from the same Android SDK checks the APK with minimum checked platform 21. Overall verification and v1/v2/v3 must succeed; the verifier must return exactly one current signer certificate DER. Its canonical SHA-256 must exactly match the repository variable, and Android Debug certificates are rejected. Certificate identity does not depend on CLI display labels or locale. Only the APK's public certificate is read, never the signing private key.
+Before upload, checks require the original `io.github.ccch1mneyyy.dsh_app` package, **DSH Go** launcher label, `side_build=false`, source version, non-placeholder code, and arm64-only ABI. Google's `apksig` verification API from the same Android SDK checks the APK with minimum checked platform 21. Overall verification and v1/v2/v3 must succeed; the verifier must return exactly one current signer certificate DER. Its canonical SHA-256 must exactly match the repository variable, and Android Debug certificates are rejected. Certificate identity does not depend on CLI display labels or locale. Only the APK's public certificate is read, never the signing private key.
 
 ## Publish (explicitly optional)
 
@@ -78,6 +80,8 @@ python3 -m unittest discover -s tooling -p 'test_root_apk_release.py'
 
 ## Install and update
 
-Download the Root APK from this fork's Releases, check `SHA256SUMS` and the personal certificate fingerprint, then manually install/update the test package. Future Root builds must keep the same package and personal signing identity to update the test App while preserving its data.
+This task only produces the original-package APK; **it does not replace the official installation on the phone**. If installation is considered later, verify `SHA256SUMS` and the fixed personal certificate first. The different signature prevents an in-place update of the official App: complete the backup/recovery checks above before separately deciding any phone-side steps. Never bypass Android signature verification.
 
-**The existing in-app updater still targets upstream.** It may download an upstream APK that installs as the original App rather than updating the Root test package. This change does not refactor update sources. Always update the Root test App manually from this fork's Releases; do not assume the upstream updater manages this personal branch.
+Future original-package Root versions retain the same appId and fixed personal key, allowing updates of our own original-package installation, not an official-key installation. The published `v1.4.1-root.1` coexistence APK is not overwritten: it uses `.test`; if installed it remains a separate App, is not updated by this APK, and has no automatic data migration.
+
+**The existing updater still targets upstream.** An official differently signed APK cannot update this personal build. Update sources are unchanged; manually download future original-package Root updates from this fork's Releases and verify the same certificate rather than bypassing signatures.

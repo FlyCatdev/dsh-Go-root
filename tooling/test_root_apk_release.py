@@ -23,7 +23,7 @@ class RootApkReleaseTest(unittest.TestCase):
     sha = "a" * 40
     public_der = b"\x30\x03\x02\x01\x01"  # Public record fixture, not a real signing key.
     cert = hashlib.sha256(public_der).hexdigest()
-    version = "1.4.1-root.1"
+    version = "1.4.1-root.2"
 
     def setUp(self):
         self.environment = patch.dict(release.os.environ, {"GITHUB_RUN_ID": "42"})
@@ -78,10 +78,10 @@ class RootApkReleaseTest(unittest.TestCase):
         return ("package: name='" + package + "' versionCode='" + code + "' versionName='" + (version or self.version) + "'\n"
                 "application-label:'" + label + "'\n")
 
-    def test_side_package_label_and_real_version_code(self):
+    def test_original_package_label_and_real_version_code(self):
         self.assertEqual(11281930, release.badging(self.badge(), self.version))
-        for text in [self.badge(package="io.github.ccch1mneyyy.dsh_app"), self.badge(code="1"),
-                     self.badge(version="1.4.1"), self.badge(label="DSH Go")]:
+        for text in [self.badge(package="io.github.ccch1mneyyy.dsh_app.test"), self.badge(code="1"),
+                     self.badge(version="1.4.1"), self.badge(label="DSH Go 测试")]:
             with self.assertRaises(ValueError): release.badging(text, self.version)
 
     def certificate_record(self, **changes):
@@ -177,7 +177,7 @@ class RootApkReleaseTest(unittest.TestCase):
 
     def test_workflow_prechecks_only_public_der_before_gradle_properties(self):
         workflow = Path(__file__).resolve().parents[1] / ".github/workflows/android-root-apk.yml"
-        step = workflow.read_text().split("      - name: Prepare private personal signing inputs\n", 1)[1].split("      - name: Build signed separate arm64 Root APK", 1)[0]
+        step = workflow.read_text().split("      - name: Prepare private personal signing inputs\n", 1)[1].split("      - name: Build signed original-package arm64 Root APK", 1)[0]
         self.assertIn("ROOT_ANDROID_CERT_SHA256: ${{ vars.ROOT_ANDROID_CERT_SHA256 }}", step)
         self.assertLess(step.index("if certificate != expected:"), step.index("with properties.open"))
         code = textwrap.dedent("          exported = subprocess.run" + step.split("          exported = subprocess.run", 1)[1].split("          def escape(value):", 1)[0])
@@ -244,7 +244,7 @@ class RootApkReleaseTest(unittest.TestCase):
                 "package": release.PACKAGE, "label": release.LABEL, "abi": "arm64-v8a", "apk": name,
                 "sha256": release.digest(folder / name), "bytes": (folder / name).stat().st_size,
                 "certificate_sha256": self.cert, "signature_schemes": ["v1", "v2", "v3"],
-                "side_build": True, "companion_pack": False, "device_root_validated": False, "workflow_run": "42"}
+                "side_build": False, "companion_pack": False, "device_root_validated": False, "workflow_run": "42"}
         (folder / "build-metadata.json").write_text(json.dumps(data))
         (folder / "SHA256SUMS").write_text(data["sha256"] + "  " + name + "\n")
         (folder / "signing-certificate.txt").write_text(self.cert)
@@ -264,9 +264,21 @@ class RootApkReleaseTest(unittest.TestCase):
     def test_source_version_mismatch_blocks_before_remote_ci(self):
         with tempfile.TemporaryDirectory() as directory:
             folder, _ = self.artifact(directory)
-            with patch.object(release, "source_version", return_value="1.4.1-root.2"), patch.object(release, "run") as gh:
+            with patch.object(release, "source_version", return_value="1.4.1-root.3"), patch.object(release, "run") as gh:
                 with self.assertRaisesRegex(ValueError, "versions differ"): release.publish(self.args(folder))
                 gh.assert_not_called()
+
+    def test_publish_rejects_side_package_or_side_metadata_before_remote_access(self):
+        for changes in [{"package": "io.github.ccch1mneyyy.dsh_app.test", "label": "DSH Go 测试", "side_build": True},
+                        {"side_build": True}, {"side_build": 0}, {"side_build": "false"}, {"side_build": None}]:
+            with tempfile.TemporaryDirectory() as directory:
+                folder, _ = self.artifact(directory)
+                path = folder / "build-metadata.json"
+                data = json.loads(path.read_text()); data.update(changes); path.write_text(json.dumps(data))
+                with patch.object(release, "source_version", return_value=self.version), patch.object(release, "run") as gh:
+                    with self.assertRaisesRegex(ValueError, "identity or certificate"):
+                        release.publish(self.args(folder))
+                    gh.assert_not_called()
 
     def test_tampered_apk_blocks_even_reading_remote_ci(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -309,6 +321,9 @@ class RootApkReleaseTest(unittest.TestCase):
                     self.assertIn("--verify-tag", argv)
                     self.assertEqual(4, len([arg for arg in argv if arg.startswith(str(folder) + "/")]))
                     self.assertNotIn("--clobber", argv)
+                    notes = Path(argv[argv.index("--notes-file") + 1]).read_text()
+                    for warning in ["same application ID", "different personal signing key", "securely back up", "No phone installation", "root.1 side package"]:
+                        self.assertIn(warning, notes)
 
     def test_existing_draft_or_release_stops_without_mutation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -380,7 +395,8 @@ class RootApkReleaseTest(unittest.TestCase):
         self.assertIn("default: false", text)
         self.assertEqual(2, text.count("github.repository == 'FlyCatdev/dsh-Go-root'"))
         self.assertEqual(2, text.count("github.ref == 'refs/heads/main'"))
-        self.assertIn("tooling/build-apk.sh --side --no-companion -f arm64", text)
+        self.assertIn("tooling/build-apk.sh --no-companion --no-star -f arm64", text)
+        self.assertNotIn("--side", text)
         self.assertIn("runtime/build-runtime.sh arm64-v8a", text)
         self.assertIn("tooling/check_runtime_bundle.py arm64", text)
         self.assertIn("cache-disabled: true", text)
