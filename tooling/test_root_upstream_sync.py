@@ -1,0 +1,284 @@
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SPEC = importlib.util.spec_from_file_location("root_upstream_sync", Path(__file__).with_name("root_upstream_sync.py"))
+sync = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(sync)
+
+
+def command(repo, *args):
+    return subprocess.check_output(["git", *args], cwd=repo, text=True, stderr=subprocess.DEVNULL).strip()
+
+
+def write(repo, name, value):
+    path = repo / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(value)
+
+
+def commit(repo, message):
+    command(repo, "add", "--all")  # Only the disposable fixture repository.
+    command(repo, "commit", "-m", message)
+    return command(repo, "rev-parse", "HEAD")
+
+
+class Toy:
+    def __init__(self, root):
+        self.path = root / "fixture"
+        self.path.mkdir()
+        command(self.path, "init", "-b", "main")
+        command(self.path, "config", "user.name", "Offline test")
+        command(self.path, "config", "user.email", "offline@example.invalid")
+        command(self.path, "config", "commit.gpgsign", "false")
+        for path in sync.CONTROLS:
+            if path == ".github/workflows":
+                write(self.path, path + "/ci.yml", "trusted CI\n")
+            else:
+                write(self.path, path, "trusted control\n")
+        for path, snippets in sync.ROOT_CONTRACT.items():
+            write(self.path, path, "\n".join(snippets) + "\n")
+        write(self.path, "app.txt", "base\n")
+        self.common = commit(self.path, "common")
+        command(self.path, "branch", "upstream")
+        write(self.path, "personal.txt", "Root fork data\n")
+        self.base = commit(self.path, "Root fork")
+
+    def upstream(self, changes):
+        command(self.path, "checkout", "upstream")
+        for path, value in changes.items():
+            if value is None:
+                (self.path / path).unlink()
+            else:
+                write(self.path, path, value)
+        sha = commit(self.path, "upstream update")
+        command(self.path, "checkout", "main")
+        return sha
+
+
+def run_row(branch, sha, status="completed", conclusion="success", number=10):
+    return {"id": number, "workflow_id": 7, "head_branch": branch, "head_sha": sha,
+            "event": "workflow_dispatch", "head_repository": {"full_name": sync.REPOSITORY},
+            "status": status, "conclusion": conclusion}
+
+
+class FakeAPI:
+    def __init__(self, base, upstream):
+        self.refs = {"main": base}
+        self.upstream_sha = upstream
+        self.rows = []
+        self.posts = []
+        self.pushed = []
+        self.promotions = []
+        self.before_promote = None
+        self.next_conclusion = "success"
+
+    def ref(self, name): return self.refs.get(name)
+    def upstream(self): return self.upstream_sha
+    def workflow(self): return 7
+    def runs(self, workflow, branch, sha): return self.rows
+
+    def api(self, method, path, payload=None, **kwargs):
+        if method == "POST" and path.endswith("/dispatches"):
+            self.posts.append((path, payload))
+            branch = payload["ref"]
+            self.rows.append(run_row(branch, self.refs[branch], conclusion=self.next_conclusion,
+                                     number=10 + len(self.rows)))
+            return None
+        if method == "GET" and path.startswith("actions/runs/"):
+            return next(row for row in self.rows if str(row["id"]) == path.split("/")[-1])
+        raise AssertionError("Unexpected mocked GitHub operation: " + method + " " + path)
+
+    def push_candidate(self, repo, branch, sha):
+        if branch in self.refs: raise AssertionError("Candidate ref must not be overwritten")
+        self.refs[branch] = sha
+        self.pushed.append((branch, sha))
+
+    def promote(self, base, candidate):
+        if self.before_promote: self.before_promote(self)
+        sync.require(self.refs["main"] == base, "Main moved during candidate validation; no promotion")
+        self.refs["main"] = candidate
+        self.promotions.append((base, candidate))
+
+
+class RootUpstreamSyncTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="offline-root-sync-test-")
+        self.addCleanup(self.temp.cleanup)
+        self.toy = Toy(Path(self.temp.name))
+        # Never fetch/push a real remote in these tests. All objects already belong to the toy repo.
+        actual = sync.git
+        def offline(repo, *args, **kwargs):
+            if args and args[0] == "fetch": return ""
+            return actual(repo, *args, **kwargs)
+        self.git_patch = patch.object(sync, "git", side_effect=offline)
+        self.git_patch.start(); self.addCleanup(self.git_patch.stop)
+        self.sleep_patch = patch.object(sync.time, "sleep", return_value=None)
+        self.sleep_patch.start(); self.addCleanup(self.sleep_patch.stop)
+
+    def test_no_update_still_reconciles_missing_main_ci_after_previous_promotion(self):
+        api = FakeAPI(self.toy.base, self.toy.common)
+        result = sync.synchronize(self.toy.path, api, self.toy.base)
+        self.assertEqual("upstream-present", result["state"])
+        self.assertEqual([("actions/workflows/7/dispatches", {"ref": "main"})], api.posts)
+        self.assertFalse(api.pushed); self.assertFalse(api.promotions)
+
+    def test_no_update_deduplicates_successful_main_push_ci(self):
+        api = FakeAPI(self.toy.base, self.toy.common)
+        row = run_row("main", self.toy.base); row["event"] = "push"; api.rows.append(row)
+        sync.synchronize(self.toy.path, api, self.toy.base)
+        self.assertFalse(api.posts)
+
+    def test_clean_merge_preserves_owned_controls_and_dispatches_both_exact_cis(self):
+        upstream = self.toy.upstream({"app.txt": "new upstream\n", ".github/workflows/ci.yml": "upstream CI\n",
+                                      ".github/workflows/new-upstream.yml": "must not run\n",
+                                      "tooling/root_apk_release.py": "untrusted replacement\n"})
+        api = FakeAPI(self.toy.base, upstream)
+        result = sync.synchronize(self.toy.path, api, self.toy.base)
+        candidate = result["main_sha"]
+        self.assertEqual("promoted", result["state"])
+        self.assertEqual("new upstream", sync.read_at(self.toy.path, candidate, "app.txt"))
+        self.assertEqual("trusted CI", sync.read_at(self.toy.path, candidate, ".github/workflows/ci.yml"))
+        self.assertEqual("trusted control", sync.read_at(self.toy.path, candidate, "tooling/root_apk_release.py"))
+        self.assertNotIn("new-upstream.yml", command(self.toy.path, "ls-tree", "-r", candidate, ".github/workflows"))
+        self.assertEqual([self.toy.base, upstream], command(self.toy.path, "show", "-s", "--format=%P", candidate).split())
+        self.assertEqual([result["candidate"], "main"], [body["ref"] for _, body in api.posts])
+        self.assertEqual(self.toy.base, command(self.toy.path, "rev-parse", "HEAD"))
+        self.assertEqual("", command(self.toy.path, "status", "--porcelain"))
+
+    def test_unexpected_conflict_stops_without_main_write(self):
+        write(self.toy.path, "app.txt", "own edit\n")
+        base = commit(self.toy.path, "own app edit")
+        upstream = self.toy.upstream({"app.txt": "conflicting upstream\n"})
+        api = FakeAPI(base, upstream)
+        with self.assertRaisesRegex(sync.SyncError, "Unexpected merge conflicts"):
+            sync.synchronize(self.toy.path, api, base)
+        self.assertEqual(base, api.ref("main")); self.assertFalse(api.pushed); self.assertFalse(api.posts)
+        self.assertEqual("own edit", (self.toy.path / "app.txt").read_text().strip())
+
+    def test_missing_root_contract_stops_before_candidate_push(self):
+        path = next(iter(sync.ROOT_CONTRACT))
+        upstream = self.toy.upstream({path: None})
+        api = FakeAPI(self.toy.base, upstream)
+        with self.assertRaises(sync.SyncError): sync.synchronize(self.toy.path, api, self.toy.base)
+        self.assertFalse(api.pushed); self.assertFalse(api.promotions)
+
+    def test_failed_candidate_ci_is_not_automatically_retried_or_promoted(self):
+        upstream = self.toy.upstream({"app.txt": "upstream\n"})
+        api = FakeAPI(self.toy.base, upstream); api.next_conclusion = "failure"
+        for _ in range(2):
+            with self.assertRaisesRegex(sync.SyncError, "CI did not succeed"):
+                sync.synchronize(self.toy.path, api, self.toy.base)
+        self.assertEqual(1, len(api.pushed)); self.assertEqual(1, len(api.posts)); self.assertFalse(api.promotions)
+
+    def test_reuses_exact_candidate_and_successful_ci_after_manual_ci_recovery(self):
+        upstream = self.toy.upstream({"app.txt": "upstream\n"})
+        api = FakeAPI(self.toy.base, upstream); api.next_conclusion = "failure"
+        with self.assertRaises(sync.SyncError): sync.synchronize(self.toy.path, api, self.toy.base)
+        api.rows[0]["conclusion"] = "success"; api.next_conclusion = "success"
+        result = sync.synchronize(self.toy.path, api, self.toy.base)
+        self.assertEqual("promoted", result["state"])
+        self.assertEqual(1, len(api.pushed)); self.assertEqual(2, len(api.posts))
+
+    def test_candidate_branch_collision_is_not_overwritten(self):
+        upstream = self.toy.upstream({"app.txt": "upstream\n"})
+        api = FakeAPI(self.toy.base, upstream)
+        api.refs[sync.branch_name(self.toy.base, upstream)] = self.toy.base
+        with self.assertRaisesRegex(sync.SyncError, "Candidate parents"):
+            sync.synchronize(self.toy.path, api, self.toy.base)
+        self.assertFalse(api.pushed); self.assertFalse(api.promotions)
+
+    def test_candidate_same_parents_and_message_cannot_hide_extra_tree_changes(self):
+        upstream = self.toy.upstream({"app.txt": "upstream\n"})
+        api = FakeAPI(self.toy.base, upstream); api.next_conclusion = "failure"
+        with self.assertRaises(sync.SyncError): sync.synchronize(self.toy.path, api, self.toy.base)
+        branch, original = api.pushed[0]
+        with tempfile.TemporaryDirectory(prefix="owned-candidate-tamper-") as directory:
+            work = Path(directory) / "work"
+            command(self.toy.path, "worktree", "add", "--detach", str(work), original)
+            try:
+                write(work, "app.txt", "not the upstream merge\n")
+                command(work, "add", "app.txt")
+                command(work, "commit", "--amend", "--no-edit")
+                api.refs[branch] = command(work, "rev-parse", "HEAD")
+            finally:
+                command(self.toy.path, "worktree", "remove", "--force", str(work))
+        with self.assertRaisesRegex(sync.SyncError, "tree differs"):
+            sync.synchronize(self.toy.path, api, self.toy.base)
+        self.assertEqual(1, len(api.posts)); self.assertFalse(api.promotions)
+
+    def test_main_movement_blocks_promotion_after_successful_ci(self):
+        upstream = self.toy.upstream({"app.txt": "upstream\n"})
+        api = FakeAPI(self.toy.base, upstream)
+        api.before_promote = lambda value: value.refs.update(main=self.toy.common)
+        with self.assertRaisesRegex(sync.SyncError, "Main moved"):
+            sync.synchronize(self.toy.path, api, self.toy.base)
+        self.assertFalse(api.promotions)
+
+    def test_real_api_promotion_checks_expected_base_and_never_forces(self):
+        api = sync.GitHub()
+        with patch.object(api, "ref", return_value="b" * 40), patch.object(api, "api") as operation:
+            with self.assertRaisesRegex(sync.SyncError, "Main moved"): api.promote("a" * 40, "c" * 40)
+            operation.assert_not_called()
+        with patch.object(api, "ref", side_effect=["a" * 40, "c" * 40]), patch.object(api, "api") as operation:
+            api.promote("a" * 40, "c" * 40)
+            self.assertEqual({"sha": "c" * 40, "force": False}, operation.call_args.args[2])
+
+    def test_ci_identity_rejects_other_workflows_refs_repos_events_and_shas(self):
+        good = run_row("main", self.toy.base)
+        self.assertIs(good, sync.select_run([good], 7, "main", self.toy.base))
+        for changes in [{"workflow_id": 8}, {"head_branch": "elsewhere"}, {"head_sha": "c" * 40},
+                        {"event": "pull_request"}, {"head_repository": {"full_name": "someone/fork"}}]:
+            self.assertIsNone(sync.select_run([{**good, **changes}], 7, "main", self.toy.base))
+
+    def test_active_ci_is_reused_without_duplicate_dispatch(self):
+        api = FakeAPI(self.toy.base, self.toy.common)
+        api.rows.append(run_row("main", self.toy.base, status="queued", conclusion=None))
+        self.assertEqual("queued", sync.ensure_ci(api, 7, "main", self.toy.base)["status"])
+        self.assertFalse(api.posts)
+
+    def test_missing_job_token_never_falls_back_to_phone_oauth(self):
+        api = sync.GitHub()
+        with patch.dict(sync.os.environ, {}, clear=True), patch.object(sync.subprocess, "run") as process:
+            with self.assertRaisesRegex(sync.SyncError, "no local OAuth fallback"): api.api("GET", "git/ref/heads/main")
+            with self.assertRaisesRegex(sync.SyncError, "no local OAuth fallback"): api.upstream()
+            process.assert_not_called()
+
+    def test_dirty_trusted_checkout_stops_before_remote_actions(self):
+        write(self.toy.path, "uncommitted.txt", "user work\n")
+        api = FakeAPI(self.toy.base, self.toy.common)
+        with self.assertRaisesRegex(sync.SyncError, "must be clean"):
+            sync.synchronize(self.toy.path, api, self.toy.base)
+        self.assertFalse(api.posts); self.assertFalse(api.pushed)
+
+    def test_dispatch_discovery_deadline_never_repeats_post(self):
+        api = FakeAPI(self.toy.base, self.toy.common)
+        calls = []
+        api.api = lambda method, path, payload=None: calls.append((method, path, payload))
+        elapsed = [0]
+        def tick(seconds): elapsed[0] += seconds
+        with self.assertRaisesRegex(sync.SyncError, "run not registered"):
+            sync.ensure_ci(api, 7, "main", self.toy.base, timeout=6,
+                           clock=lambda: elapsed[0], sleep=tick)
+        self.assertEqual(1, len(calls))
+
+    def test_watcher_workflow_has_only_temporary_token_and_trusted_main_entry(self):
+        text = (Path(__file__).resolve().parents[1] / ".github/workflows/root-upstream-sync.yml").read_text()
+        self.assertIn("cron: '17 * * * *'", text)
+        self.assertIn("workflow_dispatch:", text)
+        self.assertIn("github.repository == 'FlyCatdev/dsh-Go-root'", text)
+        self.assertIn("github.ref == 'refs/heads/main'", text)
+        self.assertIn("persist-credentials: false", text)
+        self.assertIn("python3 -I tooling/root_upstream_sync.py", text)
+        self.assertNotIn("secrets.", text)
+        self.assertNotIn("pull_request:", text)
+        self.assertNotIn("pull-requests:", text)
+        self.assertNotIn("RootApkCertificateVerifier.java", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

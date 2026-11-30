@@ -33,7 +33,7 @@ These are not upstream signing credentials. The workflow checks that settings ex
 ## Build
 
 1. Merge reviewed Root code and build configuration into your own `main`, allowing normal **CI** to run for that main push.
-2. Source version must be `X.Y.Z-root.N+1`, for this release, `1.4.1-root.2+1`. Update the source version and bilingual guide READMEs, then run the real project generators; do not edit generated outputs. Increment `root.N` for each release rather than replacing an existing version.
+2. Source `pubspec`, AppInfo fallback and guide versions follow the upstream base (for example `1.4.2+1`), rather than changing source versions on every automatic build. CI allocates artifact version `X.Y.Z-root.N` and passes the standard script's `--build-name` override. A new release of the same base must have a larger `root.N`; never overwrite a tag/asset. Root builds also pass `--dart-define=DSH_ROOT_UPDATE_CHANNEL=true`.
 3. In Actions choose **Android Root APK → Run workflow → main**. `publish` defaults to **false**, producing only a build artifact.
 
 CLI equivalent:
@@ -46,7 +46,7 @@ The build uses the CI versions of Flutter 3.47.7, Node 24.22.1, JDK 17, and Grad
 
 GitHub runners set `UBUNTU_MIRROR`, `UBUNTU_ARCHIVE_AMD64`, and `UBUNTU_ARCHIVE_ARM64` to official Ubuntu origins to avoid timeouts to the default mirror. Fixed versions, SHA-256 checks, signed InRelease metadata, and deb hashes remain enforced. Without overrides local builds keep their original mirrors, and the bundled device-side source configuration is unchanged.
 
-versionName comes from source without the `+1` placeholder; the standard build script generates versionCode from its build clock instead of fixing it at 1. Root workflow runs are serialized rather than publishing concurrently.
+versionName is the CI-allocated base version plus `-root.N`, without `+1`; the standard build script still generates versionCode from its build clock instead of fixing it at 1. Root workflow runs are serialized rather than publishing concurrently.
 
 The **root-apk-arm64** artifact contains exactly:
 
@@ -55,7 +55,7 @@ The **root-apk-arm64** artifact contains exactly:
 - `build-metadata.json`: built SHA, package/version, ABI, APK hash, public certificate fingerprint, and the fact that device validation is still pending
 - `signing-certificate.txt`: public fingerprint notice, not a private key
 
-Before upload, checks require the original `io.github.ccch1mneyyy.dsh_app` package, **DSH Go** launcher label, `side_build=false`, source version, non-placeholder code, and arm64-only ABI. Google's `apksig` verification API from the same Android SDK checks the APK with minimum checked platform 21. Overall verification and v1/v2/v3 must succeed; the verifier must return exactly one current signer certificate DER. Its canonical SHA-256 must exactly match the repository variable, and Android Debug certificates are rejected. Certificate identity does not depend on CLI display labels or locale. Only the APK's public certificate is read, never the signing private key.
+Before upload, checks require the original `io.github.ccch1mneyyy.dsh_app` package, **DSH Go** launcher label, `side_build=false`, expected artifact version, non-placeholder code, and arm64-only ABI. Google's `apksig` verification API from the same Android SDK checks the APK with minimum checked platform 21. Overall verification and v1/v2/v3 must succeed; the verifier must return exactly one current signer certificate DER. Its canonical SHA-256 must exactly match the repository variable, and Android Debug certificates are rejected. Certificate identity does not depend on CLI display labels or locale. Only the APK's public certificate is read, never the signing private key.
 
 ## Publish (explicitly optional)
 
@@ -78,10 +78,18 @@ Public artifact validation and release gating are in `tooling/root_apk_release.p
 python3 -m unittest discover -s tooling -p 'test_root_apk_release.py'
 ```
 
+## Own Root update channel
+
+Root builds enable `--dart-define=DSH_ROOT_UPDATE_CHANNEL=true` and use only the GitHub Releases list API for `FlyCatdev/dsh-Go-root`, including prereleases. AppVersion numeric ordering selects a usable published `root.N` arm64 asset rather than trusting API order. Drafts, malformed entries, non-Root versions and incomplete assets are ignored. Non-Root builds retain upstream behavior by default.
+
+This channel ignores original mirrors, feeds, accelerators and beta settings. It does not use `/releases/latest` or `latest/download/update.json`, and sends no GitHub/beta token in update requests. Size/digest come from API asset metadata; if a digest is absent, only the same fork/tag's `SHA256SUMS` may supply it. No valid digest means no download. Existing hash, version/package and installed-signature guards remain intact. Stale upstream cached offers are discarded without clearing conversations, keys or other user data.
+
+**One manual bootstrap update is still required.** Installed `root.2` contains the old update configuration; changing GitHub publishing cannot rewrite a compiled installed APK. Manually obtain the first new-channel APK from this fork's Releases, verify the personal certificate and install it as a normal same-signature update. Only then can in-app checks discover future own-fork Root releases. For an existing personal original-package installation, this is not an uninstall/migration procedure.
+
 ## Install and update
 
 This task only produces the original-package APK; **it does not replace the official installation on the phone**. If installation is considered later, verify `SHA256SUMS` and the fixed personal certificate first. The different signature prevents an in-place update of the official App: complete the backup/recovery checks above before separately deciding any phone-side steps. Never bypass Android signature verification.
 
 Future original-package Root versions retain the same appId and fixed personal key, allowing updates of our own original-package installation, not an official-key installation. The published `v1.4.1-root.1` coexistence APK is not overwritten: it uses `.test`; if installed it remains a separate App, is not updated by this APK, and has no automatic data migration.
 
-**The existing updater still targets upstream.** An official differently signed APK cannot update this personal build. Update sources are unchanged; manually download future original-package Root updates from this fork's Releases and verify the same certificate rather than bypassing signatures.
+After bootstrap, in-app checks use this fork; manual downloads from its Releases remain available. Old `root.2` still targets upstream until that bootstrap update. An official differently signed APK cannot update this personal build; every route must retain the same trusted signing identity, never bypass signatures.

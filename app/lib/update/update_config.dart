@@ -6,6 +6,8 @@
 /// The GitHub API backs up its manifest; public accelerators are a last resort.
 ///
 /// Build-time overrides (no code change needed):
+/// - `--dart-define=DSH_ROOT_UPDATE_CHANNEL=true` uses only this fork's Root
+///   prereleases; ignores all mirrors, custom feeds and beta-channel settings;
 /// - `--dart-define=DSH_BETA_CHANNEL_ORIGIN=https://example.com` moves the beta
 ///   channel;
 /// - `--dart-define=DSH_UPDATE_MIRROR=https://example.com` moves the copy of
@@ -17,14 +19,20 @@
 library;
 
 /// GitHub repository the releases live in.
-const updateRepo = 'ccch1mneyyy/dsh-go';
+const rootUpdateChannel = bool.fromEnvironment('DSH_ROOT_UPDATE_CHANNEL');
+const rootUpdateRepo = 'FlyCatdev/dsh-Go-root';
+const updateRepo = rootUpdateChannel ? rootUpdateRepo : 'ccch1mneyyy/dsh-go';
+
+final rootGithubReleasesApi = Uri.parse('https://api.github.com/repos/$rootUpdateRepo/releases?per_page=100');
 
 /// `releases/latest` of the REST API: tag, notes, assets with sizes and
 /// SHA-256 digests. Unauthenticated: 60 requests per hour per IP.
-final githubLatestApi = Uri.parse('https://api.github.com/repos/$updateRepo/releases/latest');
+final githubLatestApi = rootUpdateChannel
+    ? rootGithubReleasesApi
+    : Uri.parse('https://api.github.com/repos/$updateRepo/releases/latest');
 
 /// The latest release's page, for "open in browser".
-final githubReleasesPage = Uri.parse('https://github.com/$updateRepo/releases/latest');
+final githubReleasesPage = Uri.parse('https://github.com/$updateRepo/releases${rootUpdateChannel ? '' : '/latest'}');
 
 /// A file attached to the latest release. github.com redirects to the asset
 /// CDN; not rate limited like the API and reachable through download mirrors.
@@ -148,13 +156,16 @@ const _betaTokenDefine = String.fromEnvironment('DSH_BETA_CHANNEL_TOKEN');
 const _betaOriginDefine = String.fromEnvironment('DSH_BETA_CHANNEL_ORIGIN', defaultValue: updateMirrorOrigin);
 
 /// The configuration the app ships with (see the library comment for overrides).
-UpdateSources defaultUpdateSources() => buildUpdateSources(
-  mirror: _mirrorDefine,
-  feed: _feedDefine == _unset ? null : _feedDefine,
-  accelerators: _mirrorsDefine == _unset ? null : _mirrorsDefine,
-  channelToken: _betaTokenDefine,
-  channelOrigin: _betaOriginDefine,
-);
+UpdateSources defaultUpdateSources() {
+  if (rootUpdateChannel) return const UpdateSources(rootChannel: true);
+  return buildUpdateSources(
+    mirror: _mirrorDefine,
+    feed: _feedDefine == _unset ? null : _feedDefine,
+    accelerators: _mirrorsDefine == _unset ? null : _mirrorsDefine,
+    channelToken: _betaTokenDefine,
+    channelOrigin: _betaOriginDefine,
+  );
+}
 
 /// [defaultUpdateSources] from the defines' values: [mirror] is the origin of
 /// a copy of the release files ('' = none); [feed] another manifest to ask
@@ -162,12 +173,14 @@ UpdateSources defaultUpdateSources() => buildUpdateSources(
 /// [publicMirrors] (null = keep them); [channelToken] turns on the beta
 /// channel at [channelOrigin] ('' = off).
 UpdateSources buildUpdateSources({
+  bool rootChannel = rootUpdateChannel,
   String mirror = updateDownloadOrigin,
   String? feed,
   String? accelerators,
   String channelToken = '',
   String channelOrigin = updateMirrorOrigin,
 }) {
+  if (rootChannel) return const UpdateSources(rootChannel: true);
   final origin = mirror.trim().replaceFirst(RegExp(r'/+$'), '');
   final own = origin.isEmpty ? null : UpdateMirror.selfHosted(origin);
   final public = accelerators == null
@@ -226,14 +239,31 @@ class UpdateEndpoint {
 /// accelerators. A previously selected accelerator wins ties among accelerators.
 /// Downloads use the asset URL and its configured mirrors as before.
 class UpdateSources {
-  const UpdateSources({this.channel, this.feed, this.useGithubApi = true, this.mirrors = const [UpdateMirror.github]});
+  const UpdateSources({
+    this.channel,
+    this.feed,
+    this.useGithubApi = true,
+    this.mirrors = const [UpdateMirror.github],
+    this.rootChannel = false,
+  });
 
+  final bool rootChannel;
   final UpdateChannel? channel;
   final Uri? feed;
   final bool useGithubApi;
   final List<UpdateMirror> mirrors;
 
   List<UpdateEndpoint> metadataEndpoints({String? preferred}) {
+    if (rootChannel) {
+      return [
+        UpdateEndpoint(
+          id: 'api:root',
+          kind: EndpointKind.githubApi,
+          url: rootGithubReleasesApi,
+          mirrorId: UpdateMirror.github.id,
+        ),
+      ];
+    }
     final manifests = [
       if (feed case final feed?) UpdateEndpoint(id: 'feed', kind: EndpointKind.manifest, url: feed, mirrorId: null),
       for (final mirror in mirrors)
@@ -260,6 +290,12 @@ class UpdateSources {
   /// fallbacks), expanded through the mirrors with [preferredMirror] first.
   /// Non-GitHub URLs are used as they are; the beta channel's carry its token.
   List<DownloadUrl> downloadUrls(List<Uri> urls, {String? preferredMirror}) {
+    if (rootChannel) {
+      return [
+        for (final url in urls.toSet().where(isOwnRootReleaseUrl))
+          DownloadUrl(url, mirrorId: UpdateMirror.github.id, label: UpdateMirror.github.label),
+      ];
+    }
     final ordered = _preferFirst(mirrors, (m) => m.id == preferredMirror);
     final seen = <Uri>{};
     final out = <DownloadUrl>[];
@@ -287,6 +323,25 @@ class UpdateSources {
     if (i <= 0) return List.of(list);
     return [list[i], ...list.sublist(0, i), ...list.sublist(i + 1)];
   }
+}
+
+/// Only public tagged assets in the own fork; never a cached upstream URL or beta/CDN file.
+bool isOwnRootReleaseUrl(Uri url, {String? tag, String? name}) {
+  final parts = url.pathSegments;
+  final repo = rootUpdateRepo.toLowerCase().split('/');
+  return url.scheme == 'https' &&
+      url.host == 'github.com' &&
+      url.port == 443 &&
+      url.userInfo.isEmpty &&
+      parts.length == 6 &&
+      parts[0].toLowerCase() == repo[0] &&
+      parts[1].toLowerCase() == repo[1] &&
+      parts[2] == 'releases' &&
+      parts[3] == 'download' &&
+      parts[4].isNotEmpty &&
+      parts[5].isNotEmpty &&
+      (tag == null || parts[4] == tag) &&
+      (name == null || parts[5] == name);
 }
 
 /// One candidate URL for a file download.

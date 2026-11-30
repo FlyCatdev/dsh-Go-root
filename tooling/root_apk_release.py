@@ -16,7 +16,10 @@ import zipfile
 REPOSITORY = "FlyCatdev/dsh-Go-root"
 PACKAGE = "io.github.ccch1mneyyy.dsh_app"
 LABEL = "DSH Go"
-VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-root\.[1-9][0-9]*")
+BASE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+VERSION = re.compile(r"([0-9]+\.[0-9]+\.[0-9]+)-root\.([1-9][0-9]*)")
+CI_PATH = ".github/workflows/ci.yml"
+ROOT_WORKFLOW = ".github/workflows/android-root-apk.yml"
 SHA = re.compile(r"[0-9a-f]{40}")
 CERT = re.compile(r"[0-9a-fA-F]{64}")
 
@@ -27,9 +30,23 @@ def require(condition, message):
 
 
 def source_version(pubspec):
-    match = re.search(r"^version:\s*([^\s+]+)(?:\+[^\s]+)?\s*$", Path(pubspec).read_text(), re.M)
-    require(match is not None and VERSION.fullmatch(match[1]), "Source version must be X.Y.Z-root.N")
-    return match[1]
+    match = re.search(r"^version:[ \t]*([^\s+]+)(?:\+[^\s]+)?[ \t]*$", Path(pubspec).read_text(), re.M)
+    require(match is not None, "Source version is missing")
+    root = VERSION.fullmatch(match[1])
+    base = root[1] if root else match[1]
+    require(BASE_VERSION.fullmatch(base) is not None, "Source version must be X.Y.Z (or a legacy Root version)")
+    return base
+
+
+def artifact_version(pubspec, sequence):
+    require(re.fullmatch(r"[1-9][0-9]*", str(sequence)) is not None, "Root build sequence must be a positive integer")
+    return source_version(pubspec) + "-root." + str(sequence)
+
+
+def checked_version(pubspec, version, sequence):
+    require(VERSION.fullmatch(version) is not None and version == artifact_version(pubspec, sequence),
+            "Artifact version differs from source base or owning workflow sequence")
+    return version
 
 
 def context(repository, ref, sha):
@@ -101,7 +118,7 @@ def canonical_certificate(apksigner, apk):
 
 def stage(args):
     context(args.repository, args.ref, args.sha)
-    version = source_version(args.pubspec)
+    version = checked_version(args.pubspec, args.version, args.sequence)
     require(run(["git", "rev-parse", "HEAD"]).strip() == args.sha, "Checkout is not the built SHA")
     code = badging(run([args.aapt2, "dump", "badging", args.apk]), version)
     cert = signer(canonical_certificate(args.apksigner, args.apk), args.cert)
@@ -127,10 +144,94 @@ def stage(args):
     print(json.dumps({"apk": name, "version": version, "version_code": code, "source_sha": args.sha}, ensure_ascii=False))
 
 
-def ci_run(runs, sha):
-    matches = [row for row in runs if row.get("headSha") == sha and row.get("event") == "push" and row.get("headBranch") == "main"]
-    require(matches, "No main-push CI run exists for the exact built SHA; artifact retained, release blocked")
-    return max(matches, key=lambda row: int(row["databaseId"]))
+def trusted_ci(row, sha, workflow_id):
+    return (row.get("head_sha") == sha and row.get("head_branch") == "main" and
+            row.get("event") in {"push", "workflow_dispatch"} and row.get("workflow_id") == workflow_id and
+            row.get("path") == CI_PATH and row.get("repository", {}).get("full_name") == REPOSITORY and
+            row.get("head_repository", {}).get("full_name") == REPOSITORY)
+
+
+def ci_run(runs, sha, workflow_id):
+    matches = [row for row in runs if trusted_ci(row, sha, workflow_id)]
+    require(matches, "No trusted main CI run exists for the exact built SHA; artifact retained, release blocked")
+    return max(matches, key=lambda row: int(row["id"]))
+
+
+def github(path):
+    return json.loads(run(["gh", "api", "repos/" + REPOSITORY + "/" + path]))
+
+
+def require_ci(sha):
+    workflow = github("actions/workflows/ci.yml")
+    require(workflow.get("path") == CI_PATH and type(workflow.get("id")) is int, "Expected the known CI workflow identity")
+    rows = github("actions/workflows/" + str(workflow["id"]) + "/runs?branch=main&head_sha=" + sha + "&per_page=100")
+    selected = ci_run(rows["workflow_runs"], sha, workflow["id"])
+    if selected.get("status") != "completed":
+        subprocess.run(["gh", "run", "watch", str(selected["id"]), "--repo", REPOSITORY,
+                        "--exit-status", "--interval", "20"], check=True, timeout=2700)
+    final = github("actions/runs/" + str(selected["id"]))
+    require(trusted_ci(final, sha, workflow["id"]) and final.get("status") == "completed" and
+            final.get("conclusion") == "success", "Exact-SHA trusted main CI did not succeed; release blocked")
+
+
+def source_event(event, event_name, repository, ref, sha):
+    context(repository, ref, sha)
+    if event_name == "workflow_dispatch":
+        publish = event.get("inputs", {}).get("publish", False)
+        require(type(publish) is bool or publish in ("true", "false"), "Invalid manual publication input")
+        return {"sha": sha, "automatic": False, "publish": publish is True or publish == "true"}
+    require(event_name == "workflow_run", "Only manual or trusted CI completion may build Root APKs")
+    row = event.get("workflow_run", {})
+    workflow = github("actions/workflows/ci.yml")
+    require(workflow.get("path") == CI_PATH and type(workflow.get("id")) is int, "Expected the known CI workflow identity")
+    require(type(row.get("id")) is int, "Missing triggering CI run identity")
+    actual = github("actions/runs/" + str(row["id"]))
+    require(trusted_ci(row, sha, workflow["id"]) and trusted_ci(actual, sha, workflow["id"]) and
+            actual.get("status") == row.get("status") == "completed" and
+            actual.get("conclusion") == row.get("conclusion") == "success",
+            "Trigger is not a successful trusted own-main CI run")
+    return {"sha": sha, "automatic": True, "publish": True}
+
+
+def already_published(sha, cert):
+    # An optimization only: a missing/old match rebuilds safely under a new run number.
+    releases = github("releases?per_page=100")
+    for release in releases:
+        tag = release.get("tag_name", "")
+        if release.get("draft") or not release.get("published_at") or not VERSION.fullmatch(tag.removeprefix("v")):
+            continue
+        annotation_ref = lookup("repos/" + REPOSITORY + "/git/ref/tags/" + tag)
+        if not annotation_ref or annotation_ref.get("object", {}).get("type") != "tag":
+            continue
+        annotation = github("git/tags/" + annotation_ref["object"]["sha"])
+        message = annotation.get("message", "").rstrip("\n")
+        prefix = "DSH Root APK workflow provenance\n"
+        if not message.startswith(prefix):
+            continue
+        try:
+            provenance = json.loads(message[len(prefix):])
+        except ValueError:
+            continue
+        if (annotation.get("object", {}).get("sha") == sha and provenance.get("repository") == REPOSITORY and
+                provenance.get("workflow") == ROOT_WORKFLOW and provenance.get("source_sha") == sha and
+                provenance.get("certificate_sha256") == cert.lower()):
+            return True
+    return False
+
+
+def prepare(args):
+    require(CERT.fullmatch(args.cert) is not None, "Missing public certificate fingerprint")
+    event = json.loads(Path(args.event_file).read_text())
+    resolved = source_event(event, args.event_name, args.repository, args.ref, args.sha)
+    require(run(["git", "rev-parse", "HEAD"]).strip() == resolved["sha"], "Checkout is not the triggering source SHA")
+    version = artifact_version(args.pubspec, args.sequence)
+    skip = resolved["automatic"] and already_published(args.sha, args.cert)
+    outputs = {"sha": args.sha, "version": version, "tag": "v" + version,
+               "publish": str(resolved["publish"]).lower(), "skip": str(skip).lower()}
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
+        for key, value in outputs.items():
+            stream.write(key + "=" + value + "\n")
+    print(json.dumps(outputs))
 
 
 def lookup(path):
@@ -167,7 +268,8 @@ def publish(args):
     data = json.loads((folder / "build-metadata.json").read_text())
     version = data.get("version", "")
     require(VERSION.fullmatch(version), "Artifact version must be X.Y.Z-root.N")
-    require(version == args.version == source_version("app/pubspec.yaml"), "Artifact, source and build-output versions differ")
+    require(version == args.version, "Artifact and build-output versions differ")
+    checked_version("app/pubspec.yaml", version, args.sequence)
     name = "dsh-go-" + version + "-arm64.apk"
     expected = {"repository": REPOSITORY, "ref": args.ref, "source_sha": args.sha, "package": PACKAGE,
                 "tag": "v" + version, "apk": name, "label": LABEL, "abi": "arm64-v8a", "side_build": False,
@@ -180,20 +282,12 @@ def publish(args):
     require(all((folder / item).is_file() and not (folder / item).is_symlink() for item in assets), "Artifact files must be regular files")
     require(digest(folder / name) == data["sha256"] and (folder / name).stat().st_size == data["bytes"], "Artifact APK hash/size mismatch")
     require((folder / "SHA256SUMS").read_text() == data["sha256"] + "  " + name + "\n", "Checksum manifest mismatch")
-    runs = json.loads(run(["gh", "run", "list", "--repo", REPOSITORY, "--workflow", "ci.yml", "--event", "push", "--branch", "main",
-                           "--commit", args.sha, "--limit", "20", "--json", "databaseId,headSha,status,conclusion,event,headBranch"]))
-    selected = ci_run(runs, args.sha)
-    if selected["status"] != "completed":
-        subprocess.run(["gh", "run", "watch", str(selected["databaseId"]), "--repo", REPOSITORY, "--exit-status", "--interval", "20"], check=True, timeout=2700)
-    final = json.loads(run(["gh", "run", "view", str(selected["databaseId"]), "--repo", REPOSITORY,
-                            "--json", "headSha,status,conclusion,event,headBranch"]))
-    require(final.get("headSha") == args.sha and final.get("event") == "push" and final.get("headBranch") == "main" and
-            final.get("status") == "completed" and final.get("conclusion") == "success", "Exact-SHA main CI did not succeed; release blocked")
+    require_ci(args.sha)
     tag = "v" + version
     prefix = "repos/" + REPOSITORY
     require(lookup(prefix + "/releases/tags/" + tag) is None, "A release already exists; inspect it rather than overwrite")
     message = "DSH Root APK workflow provenance\n" + json.dumps({
-        "repository": REPOSITORY, "workflow": ".github/workflows/android-root-apk.yml", "run_id": run_id,
+        "repository": REPOSITORY, "workflow": ROOT_WORKFLOW, "run_id": run_id,
         "source_sha": args.sha, "certificate_sha256": args.cert.lower(),
     }, sort_keys=True, separators=(",", ":"))
     owned_tag(prefix, tag, args.sha, message)
@@ -226,23 +320,34 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     version = commands.add_parser("version")
     version.add_argument("--pubspec", default="app/pubspec.yaml")
+    version.add_argument("--sequence", required=True)
+    preparation = commands.add_parser("prepare")
+    preparation.add_argument("--repository", required=True)
+    preparation.add_argument("--ref", required=True)
+    preparation.add_argument("--sha", required=True)
+    preparation.add_argument("--cert", required=True)
+    preparation.add_argument("--event-file", required=True)
+    preparation.add_argument("--event-name", required=True)
+    preparation.add_argument("--pubspec", default="app/pubspec.yaml")
+    preparation.add_argument("--sequence", required=True)
     for name in ["stage", "publish"]:
         command = commands.add_parser(name)
         command.add_argument("--repository", required=True)
         command.add_argument("--ref", required=True)
         command.add_argument("--sha", required=True)
         command.add_argument("--cert", required=True)
+        command.add_argument("--version", required=True)
+        command.add_argument("--sequence", required=True)
         command.add_argument("--output", default="dist-root-apk")
         if name == "stage":
             command.add_argument("--apk", required=True)
             command.add_argument("--aapt2", required=True)
             command.add_argument("--apksigner", required=True)
             command.add_argument("--pubspec", default="app/pubspec.yaml")
-        else:
-            command.add_argument("--version", required=True)
     args = parser.parse_args()
     try:
-        if args.action == "version": print(source_version(args.pubspec))
+        if args.action == "version": print(artifact_version(args.pubspec, args.sequence))
+        elif args.action == "prepare": prepare(args)
         elif args.action == "stage": stage(args)
         else: publish(args)
     except (ValueError, OSError, subprocess.SubprocessError, zipfile.BadZipFile) as error:

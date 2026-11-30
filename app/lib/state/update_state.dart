@@ -396,7 +396,10 @@ class AppUpdateController extends Notifier<AppUpdateState> {
     ReleaseInfo? cached;
     try {
       final raw = prefs.getString(_latestKey);
-      if (raw != null) cached = parseUpdateManifest(jsonDecode(raw));
+      if (raw != null) {
+        final offer = parseUpdateManifest(jsonDecode(raw));
+        if (!ref.read(updateSourcesProvider).rootChannel || isOwnRootRelease(offer)) cached = offer;
+      }
     } catch (_) {}
     final latest = cached != null && cached.version.isNewerThan(current) ? cached : null;
     if (latest == null) {
@@ -561,7 +564,10 @@ class AppUpdateController extends Notifier<AppUpdateState> {
     ReleaseInfo? cached;
     try {
       final raw = prefs.getString(_latestKey);
-      if (raw != null) cached = parseUpdateManifest(jsonDecode(raw));
+      if (raw != null) {
+        final offer = parseUpdateManifest(jsonDecode(raw));
+        if (!ref.read(updateSourcesProvider).rootChannel || isOwnRootRelease(offer)) cached = offer;
+      }
     } catch (_) {}
     final latest = cached != null && cached.version.isNewerThan(current) ? cached : null;
     if (latest == null) unawaited(prefs.remove(_latestKey));

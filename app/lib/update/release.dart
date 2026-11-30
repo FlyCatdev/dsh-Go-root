@@ -231,6 +231,42 @@ ReleaseInfo parseGithubRelease(Object? json) {
   );
 }
 
+/// An own-fork Root offer must have the expected arm64 asset, size and checksum route.
+/// Used for both API-list entries and cached offers from a previous installation.
+bool isOwnRootRelease(ReleaseInfo release) {
+  final version = release.version;
+  final pre = version.preRelease;
+  if (pre.length != 2 || pre[0] != 'root' || !RegExp(r'^[1-9][0-9]*$').hasMatch(pre[1])) return false;
+  if (AppVersion.tryParse(release.tag)?.name != version.name) return false;
+  final asset = release.apkFor(ApkFlavor.arm64);
+  if (asset == null ||
+      asset.name != apkAssetName(version, ApkFlavor.arm64) ||
+      asset.size == null ||
+      asset.size! <= 0 ||
+      !isOwnRootReleaseUrl(asset.url, tag: release.tag, name: asset.name))
+    return false;
+  final sums = release.checksumsUrl;
+  return asset.sha256 != null || sums != null && isOwnRootReleaseUrl(sums, tag: release.tag, name: checksumsName);
+}
+
+/// GitHub's list API includes prereleases; do not trust API ordering or the first draft.
+ReleaseInfo parseRootGithubReleases(Object? json) {
+  if (json is! List) throw const FormatException('Root releases is not a list');
+  ReleaseInfo? newest;
+  for (final entry in json) {
+    if (entry is! Map || entry['draft'] != false) continue;
+    try {
+      final release = parseGithubRelease(entry);
+      if (isOwnRootRelease(release) && (newest == null || release.version.isNewerThan(newest.version)))
+        newest = release;
+    } on Object {
+      // One malformed/draft entry must not hide other usable published Root releases.
+    }
+  }
+  if (newest == null) throw const FormatException('no usable published Root release');
+  return newest;
+}
+
 /// Parses an `update.json` manifest ([ReleaseInfo.toManifestJson]). Relative
 /// asset URLs resolve against [base] (the manifest's own URL); a missing URL
 /// means the GitHub release asset for the tag. Files named anything but a

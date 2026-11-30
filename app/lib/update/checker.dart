@@ -149,7 +149,7 @@ class UpdateChecker {
     try {
       final json = jsonDecode(body);
       return switch (endpoint.kind) {
-        EndpointKind.githubApi => parseGithubRelease(json),
+        EndpointKind.githubApi => sources.rootChannel ? parseRootGithubReleases(json) : parseGithubRelease(json),
         EndpointKind.manifest => parseUpdateManifest(json, base: endpoint.url),
       };
     } on Object {

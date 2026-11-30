@@ -38,6 +38,23 @@ Map<String, Object?> _release({String version = '1.2.0', List<int>? apk, String?
   },
 };
 
+const _rootTag = 'v1.4.1-root.3';
+const _rootName = 'dsh-go-1.4.1-root.3-arm64.apk';
+const _rootApkUrl = 'https://github.com/FlyCatdev/dsh-Go-root/releases/download/$_rootTag/$_rootName';
+Map<String, Object?> _rootRelease({String? digest}) => {
+  'draft': false,
+  'prerelease': true,
+  'tag_name': _rootTag,
+  'assets': [
+    {
+      'name': _rootName,
+      'browser_download_url': _rootApkUrl,
+      'size': _apk.length,
+      'digest': 'sha256:${digest ?? sha256.convert(_apk)}',
+    },
+  ],
+};
+
 void main() {
   group('isAutoCheckDue', () {
     final now = DateTime(2026, 11, 2, 9);
@@ -95,12 +112,12 @@ void main() {
     });
     tearDown(() => dir.deleteSync(recursive: true));
 
-    ProviderContainer container() {
+    ProviderContainer container({UpdateSources sources = _sources}) {
       final c = ProviderContainer(
         overrides: [
           updateHttpProvider.overrideWithValue(http),
           updateInstallerProvider.overrideWithValue(installer),
-          updateSourcesProvider.overrideWithValue(_sources),
+          updateSourcesProvider.overrideWithValue(sources),
           updateClockProvider.overrideWithValue(() => now),
           updateFlavorNameProvider.overrideWithValue(flavor),
           updateDirectoryProvider.overrideWithValue(() async => dir),
@@ -270,6 +287,54 @@ void main() {
       await ready(after);
       expect(after.read(appUpdateProvider).hasUpdate, isFalse);
       expect((await SharedPreferences.getInstance()).getString('update_latest'), isNull);
+    });
+
+    test('Root bootstrap drops cached upstream offers but preserves own cached offer', () async {
+      installer.app = const InstalledApp(versionName: '1.4.1-root.2', versionCode: 11290000, abi: 'arm64');
+      SharedPreferences.setMockInitialValues({'update_latest': jsonEncode(_release(version: '9.0.0'))});
+      final first = container(sources: const UpdateSources(rootChannel: true));
+      await ready(first);
+      expect(first.read(appUpdateProvider).latest, isNull);
+      expect((await SharedPreferences.getInstance()).getString('update_latest'), isNull);
+      expect(http.requests, isEmpty);
+      final own = parseRootGithubReleases([_rootRelease()]);
+      SharedPreferences.setMockInitialValues({'update_latest': jsonEncode(own.toManifestJson())});
+      final second = container(sources: const UpdateSources(rootChannel: true));
+      await ready(second);
+      expect(second.read(appUpdateProvider).latest!.version.name, '1.4.1-root.3');
+      expect(second.read(appUpdateProvider).current.toString(), '1.4.1-root.2+11290000');
+      expect(http.requests, isEmpty);
+    });
+
+    test('Root prerelease after installed root.2 still fails a bad APK checksum', () async {
+      installer.app = const InstalledApp(versionName: '1.4.1-root.2', versionCode: 11290000, abi: 'arm64');
+      http.routes[rootGithubReleasesApi.toString()] = (_, _) =>
+          textResponse(jsonEncode([_rootRelease(digest: 'f' * 64)]));
+      http.routes[_rootApkUrl] = fileRoute(_apk);
+      final c = container(sources: const UpdateSources(rootChannel: true));
+      final controller = await ready(c);
+      await controller.check();
+      expect(c.read(appUpdateProvider).latest!.version.name, '1.4.1-root.3');
+      await controller.startDownload();
+      expect(c.read(appUpdateProvider).problem, UpdateProblem.checksum);
+      await controller.install();
+      expect(installer.installed, isEmpty);
+      expect(http.urls.every((url) => url.contains(rootUpdateRepo)), isTrue);
+    });
+
+    test('Root channel does not bypass installed-app signer checks', () async {
+      installer.app = const InstalledApp(versionName: '1.4.1-root.2', versionCode: 11290000, abi: 'arm64');
+      installer.inspection = const ApkInspection(valid: true, signatureMatches: false);
+      http.routes[rootGithubReleasesApi.toString()] = (_, _) => textResponse(jsonEncode([_rootRelease()]));
+      http.routes[_rootApkUrl] = fileRoute(_apk);
+      final c = container(sources: const UpdateSources(rootChannel: true));
+      final controller = await ready(c);
+      await controller.check();
+      await controller.startDownload();
+      expect(c.read(appUpdateProvider).task, UpdateTaskPhase.ready);
+      await controller.install();
+      expect(c.read(appUpdateProvider).problem, UpdateProblem.signature);
+      expect(installer.installed, isEmpty);
     });
 
     test('download → no install permission → settings → back → install', () async {

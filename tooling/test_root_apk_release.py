@@ -23,7 +23,9 @@ class RootApkReleaseTest(unittest.TestCase):
     sha = "a" * 40
     public_der = b"\x30\x03\x02\x01\x01"  # Public record fixture, not a real signing key.
     cert = hashlib.sha256(public_der).hexdigest()
-    version = "1.4.1-root.2"
+    version = "1.4.1-root.23"
+    sequence = "23"
+    workflow_id = 77
 
     def setUp(self):
         self.environment = patch.dict(release.os.environ, {"GITHUB_RUN_ID": "42"})
@@ -57,15 +59,22 @@ class RootApkReleaseTest(unittest.TestCase):
         for name, value in official.items():
             self.assertIn(name + ": " + value, workflow)
 
-    def test_only_personal_root_versions_are_accepted(self):
+    def test_source_base_and_owning_run_generate_artifact_version(self):
         with tempfile.TemporaryDirectory() as directory:
             pubspec = Path(directory) / "pubspec.yaml"
-            for version in [self.version, "2.0.0-root.23"]:
+            for version in ["1.4.1", "1.4.1-root.2"]:
                 pubspec.write_text("version: " + version + "+1\n")
-                self.assertEqual(version, release.source_version(pubspec))
-            for version in ["1.4.1", "1.4.1-beta.1", "1.4.1-root.0", "1.4.1-root.1;echo"]:
+                self.assertEqual("1.4.1", release.source_version(pubspec))
+                self.assertEqual(self.version, release.artifact_version(pubspec, self.sequence))
+                self.assertEqual(self.version, release.checked_version(pubspec, self.version, self.sequence))
+            for version in ["1.4.1-beta.1", "1.4.1-root.0", "1.4.1-root.1;echo", "v1.4.1", "1.4"]:
                 pubspec.write_text("version: " + version + "+1\n")
                 with self.assertRaises(ValueError): release.source_version(pubspec)
+            pubspec.write_text("version: 1.4.1+1\n")
+            for sequence in ["0", "-1", "1;echo", "1.0", "01", True]:
+                with self.assertRaises(ValueError): release.artifact_version(pubspec, sequence)
+            for version, sequence in [("1.4.2-root.23", "23"), (self.version, "24"), ("1.4.1", "23")]:
+                with self.assertRaises(ValueError): release.checked_version(pubspec, version, sequence)
 
     def test_repository_ref_and_exact_sha_are_required(self):
         release.context(release.REPOSITORY, "refs/heads/main", self.sha)
@@ -175,43 +184,121 @@ class RootApkReleaseTest(unittest.TestCase):
         self.assertFalse(hasattr(release, "public_signer_diagnostics"))
         self.assertFalse(hasattr(release, "excluded_certificate_context"))
 
-    def test_workflow_prechecks_only_public_der_before_gradle_properties(self):
-        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/android-root-apk.yml"
-        step = workflow.read_text().split("      - name: Prepare private personal signing inputs\n", 1)[1].split("      - name: Build signed original-package arm64 Root APK", 1)[0]
+    def test_signing_runner_prechecks_only_public_der(self):
+        text = (MODULE.parents[1] / ".github/workflows/android-root-apk.yml").read_text()
+        step = text.split("      - name: Prepare isolated personal signing inputs\n", 1)[1].split("          PYKEY", 1)[0]
         self.assertIn("ROOT_ANDROID_CERT_SHA256: ${{ vars.ROOT_ANDROID_CERT_SHA256 }}", step)
-        self.assertLess(step.index("if certificate != expected:"), step.index("with properties.open"))
-        code = textwrap.dedent("          exported = subprocess.run" + step.split("          exported = subprocess.run", 1)[1].split("          def escape(value):", 1)[0])
-        public_der = b"synthetic public certificate DER bytes; never a private key"
+        self.assertNotIn("key.properties", step)
+        code = textwrap.dedent("          exported = subprocess.run" + step.split("          exported = subprocess.run", 1)[1])
+        public_der = b"synthetic public DER; no private key"
         fingerprint = hashlib.sha256(public_der).hexdigest()
         for expected in [fingerprint, "0" * 64]:
             captured = io.StringIO()
-            with patch.dict(os.environ, {"ROOT_ANDROID_KEY_ALIAS": "synthetic-alias", "ROOT_ANDROID_STORE_PASSWORD": "SYNTHETIC_PASSWORD_NOT_FOR_ARGV", "ROOT_ANDROID_CERT_SHA256": expected.upper()}), patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, public_der, b"UNSAFE_GENERAL_OUTPUT")) as keytool, contextlib.redirect_stdout(captured):
-                scope = {"subprocess": subprocess, "hashlib": hashlib, "os": os, "key": Path("/synthetic/not-read.jks")}
-                if expected == fingerprint:
-                    exec(compile(code, str(workflow), "exec"), scope)
+            with patch.dict(os.environ, {"ROOT_ANDROID_KEY_ALIAS": "synthetic-alias", "ROOT_ANDROID_STORE_PASSWORD": "SYNTHETIC_PRIVATE_PASSWORD"}), patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, public_der, b"UNSAFE_STDERR")) as keytool, contextlib.redirect_stdout(captured):
+                scope = {"subprocess": subprocess, "hashlib": hashlib, "os": os, "key": Path("/synthetic/not-read.p12"), "expected": expected}
+                if expected == fingerprint: exec(compile(code, "workflow", "exec"), scope)
                 else:
-                    with self.assertRaisesRegex(SystemExit, "public certificate differs"):
-                        exec(compile(code, str(workflow), "exec"), scope)
+                    with self.assertRaises(SystemExit): exec(compile(code, "workflow", "exec"), scope)
                 argv = keytool.call_args.args[0]
-                self.assertEqual(["keytool", "-exportcert"], argv[:2])
                 self.assertIn("-storepass:env", argv)
-                self.assertNotIn("SYNTHETIC_PASSWORD_NOT_FOR_ARGV", argv)
-                self.assertNotIn("-rfc", argv)
+                self.assertNotIn("SYNTHETIC_PRIVATE_PASSWORD", argv)
                 self.assertTrue(keytool.call_args.kwargs["capture_output"])
-                self.assertTrue(keytool.call_args.kwargs["check"])
-                self.assertLessEqual(keytool.call_args.kwargs["timeout"], 60)
-            self.assertIn(fingerprint, captured.getvalue())
-            self.assertNotIn("synthetic public certificate DER bytes", captured.getvalue())
-            self.assertNotIn("UNSAFE_GENERAL_OUTPUT", captured.getvalue())
-            self.assertNotIn("SYNTHETIC_PASSWORD_NOT_FOR_ARGV", captured.getvalue())
+            self.assertNotIn("SYNTHETIC_PRIVATE_PASSWORD", captured.getvalue())
+            self.assertNotIn("UNSAFE_STDERR", captured.getvalue())
+            self.assertNotIn("synthetic public DER", captured.getvalue())
 
+    def ci(self, **changes):
+        row = {"id": 10, "head_sha": self.sha, "event": "push", "head_branch": "main", "status": "completed", "conclusion": "success",
+               "workflow_id": self.workflow_id, "path": release.CI_PATH,
+               "repository": {"full_name": release.REPOSITORY}, "head_repository": {"full_name": release.REPOSITORY}}
+        row.update(changes)
+        return row
 
-    def test_ci_must_be_the_exact_main_push_and_latest_matching_run(self):
-        good = {"databaseId": 10, "headSha": self.sha, "event": "push", "headBranch": "main", "status": "completed", "conclusion": "success"}
-        bad = [dict(good, headSha="c" * 40), dict(good, event="pull_request"), dict(good, headBranch="feature")]
-        with self.assertRaises(ValueError): release.ci_run(bad, self.sha)
-        newer = dict(good, databaseId=11, conclusion="failure")
-        self.assertEqual(11, release.ci_run(bad + [good, newer], self.sha)["databaseId"])
+    def test_ci_accepts_only_known_workflow_own_main_and_exact_sha(self):
+        good = self.ci()
+        dispatch = self.ci(id=11, event="workflow_dispatch")
+        for changes in [{"head_sha": "c" * 40}, {"event": "pull_request"}, {"event": "schedule"}, {"head_branch": "feature"},
+                        {"workflow_id": 99}, {"path": ".github/workflows/fake-ci.yml"},
+                        {"repository": {"full_name": "other/repo"}}, {"head_repository": {"full_name": "other/repo"}}]:
+            self.assertFalse(release.trusted_ci(self.ci(**changes), self.sha, self.workflow_id))
+        self.assertEqual(11, release.ci_run([good, dispatch], self.sha, self.workflow_id)["id"])
+        newer = self.ci(id=12, conclusion="failure")
+        self.assertEqual(12, release.ci_run([good, newer], self.sha, self.workflow_id)["id"])
+        with self.assertRaises(ValueError): release.ci_run([], self.sha, self.workflow_id)
+
+    def test_workflow_run_trigger_is_verified_against_api_not_name_alone(self):
+        event = {"workflow_run": self.ci()}
+        def github(path):
+            return {"id": self.workflow_id, "path": release.CI_PATH} if path == "actions/workflows/ci.yml" else self.ci()
+        with patch.object(release, "github", side_effect=github):
+            self.assertEqual({"sha": self.sha, "automatic": True, "publish": True},
+                             release.source_event(event, "workflow_run", release.REPOSITORY, "refs/heads/main", self.sha))
+        for changes in [{"conclusion": "failure"}, {"status": "in_progress"}, {"workflow_id": 88}, {"head_branch": "feature"},
+                        {"event": "pull_request"}, {"head_repository": {"full_name": "attacker/repo"}}]:
+            with patch.object(release, "github", side_effect=github):
+                with self.assertRaises(ValueError): release.source_event({"workflow_run": self.ci(**changes)}, "workflow_run", release.REPOSITORY, "refs/heads/main", self.sha)
+        with patch.object(release, "github", side_effect=[{"id": self.workflow_id, "path": release.CI_PATH}, self.ci(conclusion="cancelled")]):
+            with self.assertRaises(ValueError): release.source_event(event, "workflow_run", release.REPOSITORY, "refs/heads/main", self.sha)
+
+    def test_manual_build_input_is_typed_and_never_uses_pr(self):
+        for value, expected in [(False, False), (True, True), ("false", False), ("true", True)]:
+            result = release.source_event({"inputs": {"publish": value}}, "workflow_dispatch", release.REPOSITORY, "refs/heads/main", self.sha)
+            self.assertIs(result["publish"], expected)
+            self.assertFalse(result["automatic"])
+        for value in ["yes", 1, [], {}]:
+            with self.assertRaises(ValueError): release.source_event({"inputs": {"publish": value}}, "workflow_dispatch", release.REPOSITORY, "refs/heads/main", self.sha)
+        with self.assertRaises(ValueError): release.source_event({}, "pull_request", release.REPOSITORY, "refs/heads/main", self.sha)
+
+    def test_publish_ci_gate_rechecks_known_workflow_and_final_exact_result(self):
+        workflow = {"id": self.workflow_id, "path": release.CI_PATH}
+        for final in [self.ci(), self.ci(event="workflow_dispatch")]:
+            with patch.object(release, "github", side_effect=[workflow, {"workflow_runs": [final]}, final]) as api:
+                release.require_ci(self.sha)
+                self.assertIn("actions/workflows/77/runs?branch=main&head_sha=" + self.sha, api.call_args_list[1].args[0])
+        for changed in [{"conclusion": "failure"}, {"head_sha": "c" * 40}, {"path": ".github/workflows/other.yml"}, {"event": "pull_request"}]:
+            with patch.object(release, "github", side_effect=[workflow, {"workflow_runs": [self.ci()]}, self.ci(**changed)]):
+                with self.assertRaisesRegex(ValueError, "did not succeed"): release.require_ci(self.sha)
+        pending = self.ci(status="in_progress", conclusion=None)
+        with patch.object(release, "github", side_effect=[workflow, {"workflow_runs": [pending]}, self.ci()]), patch.object(release.subprocess, "run") as watch:
+            release.require_ci(self.sha)
+            self.assertIn("watch", watch.call_args.args[0])
+            self.assertEqual(2700, watch.call_args.kwargs["timeout"])
+
+    def test_automatic_rerun_skip_requires_own_published_source_and_cert(self):
+        provenance = {"repository": release.REPOSITORY, "workflow": release.ROOT_WORKFLOW,
+                      "run_id": "42", "source_sha": self.sha, "certificate_sha256": self.cert}
+        tag = "v" + self.version
+        published = {"tag_name": tag, "draft": False, "published_at": "2026-11-30T00:00:00Z"}
+        annotation = {"object": {"sha": self.sha}, "message": "DSH Root APK workflow provenance\n" + json.dumps(provenance)}
+        def api(path): return [published] if path == "releases?per_page=100" else annotation
+        ref = {"object": {"type": "tag", "sha": "c" * 40}}
+        with patch.object(release, "github", side_effect=api), patch.object(release, "lookup", return_value=ref):
+            self.assertTrue(release.already_published(self.sha, self.cert))
+            self.assertFalse(release.already_published("d" * 40, self.cert))
+            self.assertFalse(release.already_published(self.sha, "e" * 64))
+        with patch.object(release, "github", return_value=[dict(published, draft=True)]), patch.object(release, "lookup") as lookup:
+            self.assertFalse(release.already_published(self.sha, self.cert))
+            lookup.assert_not_called()
+        with patch.object(release, "github", side_effect=api), patch.object(release, "lookup", return_value={"object": {"type": "commit", "sha": self.sha}}):
+            self.assertFalse(release.already_published(self.sha, self.cert))
+
+    def test_prepare_pins_outputs_and_skips_only_automatic_published_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pubspec = root / "pubspec.yaml"; pubspec.write_text("version: 1.4.1+1\n")
+            event = root / "event.json"; event.write_text("{}")
+            for automatic, skip in [(True, True), (False, False)]:
+                output = root / ("outputs-" + str(automatic))
+                args = argparse.Namespace(repository=release.REPOSITORY, ref="refs/heads/main", sha=self.sha, cert=self.cert,
+                                          event_file=str(event), event_name="workflow_run" if automatic else "workflow_dispatch",
+                                          pubspec=str(pubspec), sequence=self.sequence)
+                with patch.object(release, "source_event", return_value={"sha": self.sha, "automatic": automatic, "publish": True}), patch.object(release, "run", return_value=self.sha), patch.object(release, "already_published", return_value=True) as published, patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}), contextlib.redirect_stdout(io.StringIO()):
+                    release.prepare(args)
+                    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                    self.assertEqual(self.sha, values["sha"])
+                    self.assertEqual(self.version, values["version"])
+                    self.assertEqual(str(skip).lower(), values["skip"])
+                    self.assertEqual(1 if automatic else 0, published.call_count)
 
     def test_api_permission_or_network_errors_are_not_absence(self):
         for result in [subprocess.CompletedProcess([], 1, "", "gh: Forbidden (HTTP 403)"),
@@ -251,21 +338,20 @@ class RootApkReleaseTest(unittest.TestCase):
         return folder, name
 
     def args(self, folder):
-        return argparse.Namespace(repository=release.REPOSITORY, ref="refs/heads/main", sha=self.sha, cert=self.cert, output=str(folder), version=self.version)
+        return argparse.Namespace(repository=release.REPOSITORY, ref="refs/heads/main", sha=self.sha, cert=self.cert, output=str(folder), version=self.version, sequence=self.sequence)
 
     def test_missing_ci_blocks_before_any_release_mutation(self):
         with tempfile.TemporaryDirectory() as directory:
             folder, _ = self.artifact(directory)
-            with patch.object(release, "source_version", return_value=self.version), patch.object(release, "run", return_value="[]") as gh:
-                with self.assertRaisesRegex(ValueError, "No main-push CI"): release.publish(self.args(folder))
-                self.assertEqual(1, gh.call_count)
-                self.assertEqual(["gh", "run", "list"], gh.call_args.args[0][:3])
+            with patch.object(release, "source_version", return_value="1.4.1"), patch.object(release, "require_ci", side_effect=ValueError("No trusted main CI")), patch.object(release, "owned_tag") as tag:
+                with self.assertRaisesRegex(ValueError, "No trusted main CI"): release.publish(self.args(folder))
+                tag.assert_not_called()
 
     def test_source_version_mismatch_blocks_before_remote_ci(self):
         with tempfile.TemporaryDirectory() as directory:
             folder, _ = self.artifact(directory)
-            with patch.object(release, "source_version", return_value="1.4.1-root.3"), patch.object(release, "run") as gh:
-                with self.assertRaisesRegex(ValueError, "versions differ"): release.publish(self.args(folder))
+            with patch.object(release, "source_version", return_value="1.4.2"), patch.object(release, "run") as gh:
+                with self.assertRaisesRegex(ValueError, "source base"): release.publish(self.args(folder))
                 gh.assert_not_called()
 
     def test_publish_rejects_side_package_or_side_metadata_before_remote_access(self):
@@ -275,7 +361,7 @@ class RootApkReleaseTest(unittest.TestCase):
                 folder, _ = self.artifact(directory)
                 path = folder / "build-metadata.json"
                 data = json.loads(path.read_text()); data.update(changes); path.write_text(json.dumps(data))
-                with patch.object(release, "source_version", return_value=self.version), patch.object(release, "run") as gh:
+                with patch.object(release, "source_version", return_value="1.4.1"), patch.object(release, "run") as gh:
                     with self.assertRaisesRegex(ValueError, "identity or certificate"):
                         release.publish(self.args(folder))
                     gh.assert_not_called()
@@ -284,7 +370,7 @@ class RootApkReleaseTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             folder, name = self.artifact(directory)
             (folder / name).write_bytes(b"tampered")
-            with patch.object(release, "source_version", return_value=self.version), patch.object(release, "run") as gh:
+            with patch.object(release, "source_version", return_value="1.4.1"), patch.object(release, "run") as gh:
                 with self.assertRaisesRegex(ValueError, "hash/size"): release.publish(self.args(folder))
                 gh.assert_not_called()
 
@@ -292,7 +378,7 @@ class RootApkReleaseTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             folder, _ = self.artifact(directory)
             state = {"ref": None, "annotation": None, "posts": 0}
-            ci = {"databaseId": 10, "headSha": self.sha, "event": "push", "headBranch": "main", "status": "completed", "conclusion": "success"}
+            ci = self.ci()
             def lookup(path):
                 return None if "/releases/tags/" in path else state["ref"]
             def command(args, timeout=120):
@@ -307,7 +393,7 @@ class RootApkReleaseTest(unittest.TestCase):
                     state["ref"] = {"object": {"type": "tag", "sha": "c" * 40}}
                     return json.dumps(state["ref"])
                 return json.dumps(state["annotation"])
-            with patch.object(release, "source_version", return_value=self.version), patch.object(release, "lookup", side_effect=lookup), patch.object(release, "run", side_effect=command), patch.object(release.subprocess, "run", side_effect=[subprocess.CalledProcessError(1, ["gh", "release", "create"]), subprocess.CompletedProcess([], 0)]) as create:
+            with patch.object(release, "source_version", return_value="1.4.1"), patch.object(release, "require_ci"), patch.object(release, "lookup", side_effect=lookup), patch.object(release, "run", side_effect=command), patch.object(release.subprocess, "run", side_effect=[subprocess.CalledProcessError(1, ["gh", "release", "create"]), subprocess.CompletedProcess([], 0)]) as create:
                 with self.assertRaises(subprocess.CalledProcessError): release.publish(self.args(folder))
                 self.assertIsNotNone(state["ref"])
                 release.publish(self.args(folder))
@@ -328,8 +414,8 @@ class RootApkReleaseTest(unittest.TestCase):
     def test_existing_draft_or_release_stops_without_mutation(self):
         with tempfile.TemporaryDirectory() as directory:
             folder, _ = self.artifact(directory)
-            ci = {"databaseId": 10, "headSha": self.sha, "event": "push", "headBranch": "main", "status": "completed", "conclusion": "success"}
-            with patch.object(release, "source_version", return_value=self.version), patch.object(release, "run", side_effect=[json.dumps([ci]), json.dumps(ci)]), patch.object(release, "lookup", return_value={"draft": True}), patch.object(release, "owned_tag") as tag:
+            ci = self.ci()
+            with patch.object(release, "source_version", return_value="1.4.1"), patch.object(release, "require_ci"), patch.object(release, "lookup", return_value={"draft": True}), patch.object(release, "owned_tag") as tag:
                 with self.assertRaisesRegex(ValueError, "release already exists"): release.publish(self.args(folder))
                 tag.assert_not_called()
 
@@ -387,28 +473,46 @@ class RootApkReleaseTest(unittest.TestCase):
     def test_ndk_step_rejects_wrong_installed_revision_before_export(self):
         self.exercise_pinned_ndk_setup("28.2.13676358", "27.2.12479018")
 
-    def test_workflow_is_manual_fork_only_and_has_no_production_publish(self):
-        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/android-root-apk.yml"
-        text = workflow.read_text()
+    def test_pipeline_isolates_personal_signing_from_build_hooks(self):
+        text = (MODULE.parents[1] / ".github/workflows/android-root-apk.yml").read_text()
         self.assertIn("workflow_dispatch:", text)
+        self.assertIn("workflow_run:", text)
+        self.assertIn("workflows: [CI]", text)
         self.assertNotIn("pull_request:", text)
         self.assertIn("default: false", text)
-        self.assertEqual(2, text.count("github.repository == 'FlyCatdev/dsh-Go-root'"))
-        self.assertEqual(2, text.count("github.ref == 'refs/heads/main'"))
-        self.assertIn("tooling/build-apk.sh --no-companion --no-star -f arm64", text)
-        self.assertNotIn("--side", text)
-        self.assertIn("runtime/build-runtime.sh arm64-v8a", text)
-        self.assertIn("tooling/check_runtime_bundle.py arm64", text)
-        self.assertIn("cache-disabled: true", text)
-        self.assertLess(text.index("java-version: '17'"), text.index("Install the pinned tawcroot NDK"))
-        self.assertLess(text.index("Install the pinned tawcroot NDK"), text.index("Create the standard Gradle wrapper"))
-        self.assertLess(text.index("Install the pinned tawcroot NDK"), text.index("Prepare private personal signing inputs"))
-        self.assertNotIn("publish-release.sh", text)
-        self.assertNotIn("--beta", text)
+        build = text.split("\n  build:", 1)[1].split("\n  sign:", 1)[0]
+        sign = text.split("\n  sign:", 1)[1].split("\n  publish:", 1)[0]
         publish = text.split("\n  publish:", 1)[1]
+        self.assertNotIn("secrets.", build)
+        self.assertNotIn("root-release.p12", build)
+        self.assertIn("test ! -e app/android/key.properties", build)
+        self.assertIn("tooling/build-apk.sh --no-companion --no-star -f arm64 --build-name", build)
+        self.assertIn("--dart-define=DSH_ROOT_UPDATE_CHANNEL=true", build)
+        self.assertIn("runtime/build-runtime.sh arm64-v8a", build)
+        self.assertIn("tooling/check_runtime_bundle.py arm64", build)
+        self.assertIn("cache-disabled: true", build)
+        self.assertIn("name: root-apk-staging-arm64", build)
+        self.assertIn("path: app/build/app/outputs/flutter-apk/app-arm64-release.apk", build)
+        self.assertNotIn("flutter ", sign)
+        self.assertNotIn("npm ", sign)
+        self.assertNotIn("gradle ", sign)
+        self.assertNotIn("key.properties", sign)
+        self.assertIn('"$ROOT_SIGNING_TOOLS/apksigner" sign', sign)
+        self.assertIn("--ks-pass env:ROOT_ANDROID_STORE_PASSWORD", sign)
+        self.assertIn("--key-pass env:ROOT_ANDROID_KEY_PASSWORD", sign)
+        self.assertNotIn("--append-signature", sign)
+        for scheme in ["v1", "v2", "v3"]:
+            self.assertIn("--" + scheme + "-signing-enabled true", sign)
+        self.assertIn("--sha \"$SOURCE_SHA\"", sign)
         self.assertNotIn("secrets.", publish)
+        self.assertIn("contents: write", publish)
         self.assertIn("actions: read", publish)
-        self.assertIn("inputs.publish == true", publish)
+        self.assertIn("--sequence \"$GITHUB_RUN_NUMBER\"", publish)
+        self.assertNotIn("publish-release.sh", text)
+        self.assertNotIn("--side", text)
+        self.assertNotIn("--beta", text)
+        self.assertNotIn("GITHUB_SHA:", text)
+
 
 
 if __name__ == "__main__":
