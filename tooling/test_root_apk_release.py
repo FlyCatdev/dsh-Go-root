@@ -6,6 +6,8 @@ import io
 import importlib.util
 import json
 import os
+import re
+import shlex
 import textwrap
 from pathlib import Path
 import subprocess
@@ -472,6 +474,17 @@ class RootApkReleaseTest(unittest.TestCase):
 
     def test_ndk_step_rejects_wrong_installed_revision_before_export(self):
         self.exercise_pinned_ndk_setup("28.2.13676358", "27.2.12479018")
+
+    def test_workflow_build_command_forwards_root_channel_to_flutter(self):
+        root = MODULE.parents[1]
+        text = (root / ".github/workflows/android-root-apk.yml").read_text()
+        command = re.search(r'(?m)^\s*(tooling/build-apk\.sh[^\n]+\\\n\s+[^\n]+)', text).group(1)
+        command = command.replace("\\\n", " ").replace('"$ARTIFACT_VERSION"', '"1.5.0-root.999"')
+        args = shlex.split(command)
+        args.insert(1, "--dry-run")
+        result = subprocess.run(["bash", *args], cwd=root, capture_output=True, text=True, check=True)
+        self.assertIn("--dart-define=DSH_ROOT_UPDATE_CHANNEL=true", result.stdout)
+        self.assertIn("1.5.0-root.999", result.stdout)
 
     def test_pipeline_isolates_personal_signing_from_build_hooks(self):
         text = (MODULE.parents[1] / ".github/workflows/android-root-apk.yml").read_text()

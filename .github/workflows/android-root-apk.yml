@@ -167,7 +167,7 @@ jobs:
           GRADLE_OPTS: -Dorg.gradle.configuration-cache=false -Dorg.gradle.caching=false
         run: |
           tooling/build-apk.sh --no-companion --no-star -f arm64 --build-name "$ARTIFACT_VERSION" \
-            --dart-define=DSH_ROOT_UPDATE_CHANNEL=true
+            -- --dart-define=DSH_ROOT_UPDATE_CHANNEL=true
       - name: Upload only the same-run staging APK, never a release
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

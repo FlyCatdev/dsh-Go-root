@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.parse import quote
@@ -45,12 +46,37 @@ def require(value, message):
         raise SyncError(message)
 
 
+def git_failure(args, stderr):
+    # Classify known failures without ever echoing remote URLs, credentials or source output.
+    operation = next((item for item in args if item in {
+        "merge", "push", "fetch", "worktree", "restore", "commit", "show", "rev-parse", "merge-base"}), "operation")
+    error = (stderr or "").lower()
+    if any(value in error for value in ("identity unknown", "unable to auto-detect email", "tell me who you are", "empty ident name")):
+        reason = "runner Git identity is missing; command-local bot identity is required"
+    elif "workflow" in error and any(value in error for value in ("permission", "refusing", "not allowed", "without")):
+        reason = "GitHub denied workflow-file permission; stop without credential fallback or force"
+    elif any(value in error for value in ("non-fast-forward", "fetch first", "stale info")):
+        reason = "remote reference changed or is not a fast-forward; no overwrite attempted"
+    elif any(value in error for value in ("authentication failed", "permission denied", "could not read username", "returned error: 403", "returned error: 401", "resource not accessible by integration")):
+        reason = "Git authentication or permission was denied; no local OAuth fallback"
+    elif "unrelated histories" in error:
+        reason = "histories cannot be merged automatically; manual review required"
+    elif any(value in error for value in ("could not resolve host", "failed to connect", "timed out", "tls connection", "gnutls")):
+        reason = "Git network connection failed or timed out; inspect connectivity"
+    else:
+        reason = "operation failed; inspect the pinned inputs manually, no force or permission bypass"
+    return "Git " + operation + " failed: " + reason
+
+
 def git(repo, *args, check=True):
-    result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", *args], cwd=repo,
+    result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
+                             "-c", "user.name=github-actions[bot]",
+                             "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+                             "-c", "commit.gpgsign=false", *args], cwd=repo,
                             capture_output=True, text=True, timeout=300,
                             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     if check and result.returncode:
-        raise SyncError("Git operation failed (no force or permission bypass): " + args[0])
+        raise SyncError(git_failure(args, result.stderr))
     return result.stdout.strip() if check else result
 
 
@@ -97,8 +123,11 @@ def merge_candidate(repo, base, upstream):
         git(repo, "worktree", "add", "--detach", str(work), base)
         try:
             merged = git(work, "merge", "--no-commit", "--no-ff", upstream, check=False)
-            require(merged.returncode in (0, 1) and git(work, "rev-parse", "MERGE_HEAD") == upstream,
-                    "Pinned merge could not be prepared")
+            if merged.returncode not in (0, 1):
+                raise SyncError(git_failure(("merge",), merged.stderr))
+            merge_head = git(work, "rev-parse", "--verify", "MERGE_HEAD", check=False)
+            require(merge_head.returncode == 0 and merge_head.stdout.strip() == upstream,
+                    "Pinned merge did not retain the expected MERGE_HEAD; stop for manual review")
             # These are explicitly fork-owned controls, not a blanket --ours policy.
             git(work, "restore", "--source=" + base, "--staged", "--worktree", "--", *CONTROLS)
             conflicts = git(work, "diff", "--name-only", "--diff-filter=U")

@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -119,6 +121,65 @@ class RootUpstreamSyncTest(unittest.TestCase):
         self.git_patch.start(); self.addCleanup(self.git_patch.stop)
         self.sleep_patch = patch.object(sync.time, "sleep", return_value=None)
         self.sleep_patch.start(); self.addCleanup(self.sleep_patch.stop)
+
+    def test_merge_works_without_any_local_global_or_system_git_identity(self):
+        upstream = self.toy.upstream({"app.txt": "fresh runner update\n"})
+        command(self.toy.path, "config", "--unset-all", "user.name")
+        command(self.toy.path, "config", "--unset-all", "user.email")
+        command(self.toy.path, "config", "user.useConfigOnly", "true")
+        home = Path(self.temp.name) / "fresh-home"; home.mkdir()
+        environment = {key: value for key, value in sync.os.environ.items()
+                       if not key.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_", "GIT_CONFIG_")) and key != "EMAIL"}
+        environment.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+                           GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null", GIT_CONFIG_NOSYSTEM="1", LC_ALL="C")
+        with patch.dict(sync.os.environ, environment, clear=True):
+            for key in ["user.name", "user.email"]:
+                missing = subprocess.run(["git", "config", "--get", key], cwd=self.toy.path, capture_output=True, text=True)
+                self.assertNotEqual(0, missing.returncode)
+            # Reproduce the missing-identity prerequisite independently of host autodetection.
+            raw_work = Path(self.temp.name) / "raw-no-identity"
+            command(self.toy.path, "worktree", "add", "--detach", str(raw_work), self.toy.base)
+            try:
+                raw = subprocess.run(["git", "merge", "--no-commit", "--no-ff", upstream], cwd=raw_work,
+                                     capture_output=True, text=True)
+                self.assertNotEqual(0, raw.returncode)
+                self.assertIn("identity", sync.git_failure(("merge",), raw.stderr))
+            finally:
+                command(self.toy.path, "worktree", "remove", "--force", str(raw_work))
+            with sync.merge_candidate(self.toy.path, self.toy.base, upstream) as candidate:
+                self.assertEqual("fresh runner update", sync.read_at(self.toy.path, candidate, "app.txt"))
+                self.assertEqual("github-actions[bot]", command(self.toy.path, "show", "-s", "--format=%cn", candidate))
+            for key in ["user.name", "user.email"]:
+                missing = subprocess.run(["git", "config", "--get", key], cwd=self.toy.path, capture_output=True, text=True)
+                self.assertNotEqual(0, missing.returncode)  # Command-local settings are not persisted.
+
+    def test_git_error_categories_never_echo_stderr_credentials_or_urls(self):
+        secret = "https://x-access-token:DO_NOT_ECHO_TOKEN@github.com/example/private.git"
+        cases = [("Committer identity unknown", "runner Git identity"),
+                 ("refusing to update workflow without workflow permission", "workflow-file permission"),
+                 ("fatal: Authentication failed", "authentication or permission"),
+                 ("fatal: returned error: 403", "authentication or permission"),
+                 ("! [rejected] main -> main (non-fast-forward)", "not a fast-forward"),
+                 ("fatal: refusing to merge unrelated histories", "histories cannot"),
+                 ("fatal: Failed to connect", "network connection"),
+                 ("fatal: unknown internal detail", "inspect the pinned inputs")]
+        for stderr, category in cases:
+            result = sync.git_failure(("-c", "credential.helper=", "push", secret), stderr + "\n" + secret)
+            self.assertIn(category, result); self.assertIn("Git push failed", result)
+            self.assertNotIn("DO_NOT_ECHO_TOKEN", result); self.assertNotIn("https://", result)
+            self.assertLess(len(result), 220)
+
+    def test_cli_failure_reports_original_safe_reason_without_nameerror(self):
+        arguments = ["root_upstream_sync.py", "--repository", sync.REPOSITORY, "--ref", "refs/heads/main",
+                     "--source-sha", "a" * 40]
+        captured = io.StringIO()
+        with patch.object(sync.sys, "argv", arguments), patch.dict(sync.os.environ, {"GITHUB_ACTIONS": "true", "GH_TOKEN": "synthetic-only"}), \
+                patch.object(sync, "synchronize", side_effect=sync.SyncError("Git merge failed: runner Git identity is missing")), \
+                contextlib.redirect_stderr(captured):
+            with self.assertRaises(SystemExit) as stopped: sync.main()
+        self.assertEqual(1, stopped.exception.code)
+        self.assertIn("root-upstream-sync: Git merge failed", captured.getvalue())
+        self.assertNotIn("NameError", captured.getvalue()); self.assertNotIn("Traceback", captured.getvalue())
 
     def test_no_update_still_reconciles_missing_main_ci_after_previous_promotion(self):
         api = FakeAPI(self.toy.base, self.toy.common)
