@@ -68,11 +68,18 @@ def run_row(branch, sha, status="completed", conclusion="success", number=10):
             "status": status, "conclusion": conclusion}
 
 
+def apk_row(sha, status="completed", conclusion="success", number=20, event="workflow_dispatch"):
+    return {"id": number, "workflow_id": 8, "head_branch": "main", "head_sha": sha,
+            "event": event, "head_repository": {"full_name": sync.REPOSITORY},
+            "repository": {"full_name": sync.REPOSITORY}, "display_title": "Root APK " + sha,
+            "status": status, "conclusion": conclusion}
+
+
 class FakeAPI:
     def __init__(self, base, upstream):
         self.refs = {"main": base}
         self.upstream_sha = upstream
-        self.rows = []
+        self.rows = [run_row("main", base, number=1), apk_row(base, number=2)]
         self.posts = []
         self.pushed = []
         self.promotions = []
@@ -82,14 +89,20 @@ class FakeAPI:
     def ref(self, name): return self.refs.get(name)
     def upstream(self): return self.upstream_sha
     def workflow(self): return 7
+    def root_workflow(self): return 8
     def runs(self, workflow, branch, sha): return self.rows
 
     def api(self, method, path, payload=None, **kwargs):
         if method == "POST" and path.endswith("/dispatches"):
             self.posts.append((path, payload))
             branch = payload["ref"]
-            self.rows.append(run_row(branch, self.refs[branch], conclusion=self.next_conclusion,
-                                     number=10 + len(self.rows)))
+            if path.split("/")[2] == "8":
+                assert payload["inputs"] == {"publish": "true", "expected_source_sha": self.refs[branch]}
+                self.rows.append(apk_row(self.refs[branch], conclusion=self.next_conclusion,
+                                         number=10 + len(self.rows)))
+            else:
+                self.rows.append(run_row(branch, self.refs[branch], conclusion=self.next_conclusion,
+                                         number=10 + len(self.rows)))
             return None
         if method == "GET" and path.startswith("actions/runs/"):
             return next(row for row in self.rows if str(row["id"]) == path.split("/")[-1])
@@ -182,10 +195,11 @@ class RootUpstreamSyncTest(unittest.TestCase):
         self.assertNotIn("NameError", captured.getvalue()); self.assertNotIn("Traceback", captured.getvalue())
 
     def test_no_update_still_reconciles_missing_main_ci_after_previous_promotion(self):
-        api = FakeAPI(self.toy.base, self.toy.common)
+        api = FakeAPI(self.toy.base, self.toy.common); api.rows = []
         result = sync.synchronize(self.toy.path, api, self.toy.base)
         self.assertEqual("upstream-present", result["state"])
-        self.assertEqual([("actions/workflows/7/dispatches", {"ref": "main"})], api.posts)
+        self.assertEqual(["actions/workflows/7/dispatches", "actions/workflows/8/dispatches"], [path for path, _ in api.posts])
+        self.assertIn("root_apk", result)
         self.assertFalse(api.pushed); self.assertFalse(api.promotions)
 
     def test_no_update_deduplicates_successful_main_push_ci(self):
@@ -207,7 +221,8 @@ class RootUpstreamSyncTest(unittest.TestCase):
         self.assertEqual("trusted control", sync.read_at(self.toy.path, candidate, "tooling/root_apk_release.py"))
         self.assertNotIn("new-upstream.yml", command(self.toy.path, "ls-tree", "-r", candidate, ".github/workflows"))
         self.assertEqual([self.toy.base, upstream], command(self.toy.path, "show", "-s", "--format=%P", candidate).split())
-        self.assertEqual([result["candidate"], "main"], [body["ref"] for _, body in api.posts])
+        self.assertEqual([result["candidate"], "main", "main"], [body["ref"] for _, body in api.posts])
+        self.assertEqual("actions/workflows/8/dispatches", api.posts[-1][0])
         self.assertEqual(self.toy.base, command(self.toy.path, "rev-parse", "HEAD"))
         self.assertEqual("", command(self.toy.path, "status", "--porcelain"))
 
@@ -240,10 +255,11 @@ class RootUpstreamSyncTest(unittest.TestCase):
         upstream = self.toy.upstream({"app.txt": "upstream\n"})
         api = FakeAPI(self.toy.base, upstream); api.next_conclusion = "failure"
         with self.assertRaises(sync.SyncError): sync.synchronize(self.toy.path, api, self.toy.base)
-        api.rows[0]["conclusion"] = "success"; api.next_conclusion = "success"
+        next(row for row in api.rows if row["workflow_id"] == 7 and row["head_branch"] != "main")["conclusion"] = "success"
+        api.next_conclusion = "success"
         result = sync.synchronize(self.toy.path, api, self.toy.base)
         self.assertEqual("promoted", result["state"])
-        self.assertEqual(1, len(api.pushed)); self.assertEqual(2, len(api.posts))
+        self.assertEqual(1, len(api.pushed)); self.assertEqual(3, len(api.posts))
 
     def test_candidate_branch_collision_is_not_overwritten(self):
         upstream = self.toy.upstream({"app.txt": "upstream\n"})
@@ -317,7 +333,7 @@ class RootUpstreamSyncTest(unittest.TestCase):
         self.assertFalse(api.posts); self.assertFalse(api.pushed)
 
     def test_dispatch_discovery_deadline_never_repeats_post(self):
-        api = FakeAPI(self.toy.base, self.toy.common)
+        api = FakeAPI(self.toy.base, self.toy.common); api.rows = []
         calls = []
         api.api = lambda method, path, payload=None: calls.append((method, path, payload))
         elapsed = [0]
@@ -326,6 +342,87 @@ class RootUpstreamSyncTest(unittest.TestCase):
             sync.ensure_ci(api, 7, "main", self.toy.base, timeout=6,
                            clock=lambda: elapsed[0], sleep=tick)
         self.assertEqual(1, len(calls))
+
+    def test_no_update_green_main_recovers_missing_apk_with_explicit_publication(self):
+        api = FakeAPI(self.toy.base, self.toy.common)
+        api.rows = [run_row("main", self.toy.base)]
+        result = sync.synchronize(self.toy.path, api, self.toy.base)
+        self.assertEqual("upstream-present", result["state"])
+        self.assertEqual(1, len(api.posts))
+        self.assertEqual(("actions/workflows/8/dispatches", {"ref": "main", "inputs": {
+            "publish": "true", "expected_source_sha": self.toy.base}}), api.posts[0])
+        self.assertIn("root_apk", result); self.assertFalse(api.promotions)
+
+    def test_existing_active_and_successful_apk_are_not_redispatched(self):
+        for status, conclusion in [("queued", None), ("in_progress", None), ("completed", "success")]:
+            api = FakeAPI(self.toy.base, self.toy.common)
+            api.rows = [run_row("main", self.toy.base), apk_row(self.toy.base, status, conclusion)]
+            result = sync.synchronize(self.toy.path, api, self.toy.base)
+            self.assertEqual(status, result["root_apk_status"]); self.assertFalse(api.posts)
+
+    def test_failed_apk_requires_manual_recovery_without_automatic_retry(self):
+        api = FakeAPI(self.toy.base, self.toy.common)
+        api.rows.append(apk_row(self.toy.base, conclusion="failure", number=99))
+        for _ in range(2):
+            with self.assertRaisesRegex(sync.SyncError, "Root APK run did not succeed"):
+                sync.synchronize(self.toy.path, api, self.toy.base)
+        self.assertFalse(api.posts); self.assertFalse(api.promotions)
+
+    def test_root_run_identity_rejects_default_sha_wrong_actual_title_and_build_only(self):
+        good = apk_row(self.toy.base)
+        self.assertIs(good, sync.select_root_run([good], 8, self.toy.base))
+        automatic = {**good, "event": "workflow_run"}
+        self.assertIs(automatic, sync.select_root_run([automatic], 8, self.toy.base))
+        invalid = [{"workflow_id": 9}, {"head_branch": "candidate"}, {"head_sha": "c" * 40},
+                   {"repository": {"full_name": "someone/fork"}},
+                   {"head_repository": {"full_name": "someone/fork"}}, {"event": "pull_request"},
+                   {"event": "workflow_run", "display_title": "Root APK " + "c" * 40},
+                   {"display_title": "Android Root APK"},
+                   {"display_title": "Root APK build-only " + self.toy.base}]
+        for fields in invalid:
+            self.assertIsNone(sync.select_root_run([{**good, **fields}], 8, self.toy.base))
+
+    def test_root_workflow_descriptor_binds_path_name_and_active_identity(self):
+        api = sync.GitHub()
+        good = {"path": sync.APK_PATH, "name": sync.APK_NAME, "state": "active", "id": 8}
+        with patch.object(api, "api", return_value=good): self.assertEqual(8, api.root_workflow())
+        for fields in [{"path": ".github/workflows/other.yml"}, {"name": "Other"}, {"state": "disabled_fork"}, {"id": True}]:
+            with patch.object(api, "api", return_value={**good, **fields}):
+                with self.assertRaisesRegex(sync.SyncError, "Root APK workflow"): api.root_workflow()
+
+    def test_main_move_before_apk_post_stops_without_dispatch(self):
+        api = FakeAPI(self.toy.base, self.toy.common)
+        api.rows = [run_row("main", self.toy.base)]
+        original = api.runs
+        def move(workflow, branch, sha):
+            if workflow == 8: api.refs["main"] = "c" * 40
+            return original(workflow, branch, sha)
+        api.runs = move
+        with self.assertRaisesRegex(sync.SyncError, "Main moved before Root APK dispatch"):
+            sync.synchronize(self.toy.path, api, self.toy.base)
+        self.assertFalse(api.posts)
+
+    def test_candidate_and_main_ci_share_one_budget_and_recovery_can_resume(self):
+        upstream = self.toy.upstream({"app.txt": "new upstream\n"})
+        api = FakeAPI(self.toy.base, upstream)
+        elapsed = [0]; deadlines = []; real_ci = sync.ensure_ci
+        def consume(*args, **kwargs):
+            deadlines.append(kwargs["deadline"]); elapsed[0] += 7
+            return real_ci(*args, **kwargs)
+        with patch.object(sync.time, "monotonic", side_effect=lambda: elapsed[0]), patch.object(sync, "ensure_ci", side_effect=consume):
+            with self.assertRaisesRegex(sync.SyncError, "Shared reconciliation deadline"):
+                sync.synchronize(self.toy.path, api, self.toy.base, timeout=10)
+        self.assertEqual([10, 10], deadlines)
+        self.assertEqual(1, len(api.posts))  # Candidate CI only; no new budget for main or APK.
+        self.assertEqual(1, len(api.promotions))  # Next check must reconcile this now-promoted main.
+
+    def test_green_old_main_apk_recovery_is_not_starved_by_new_upstream(self):
+        upstream = self.toy.upstream({"app.txt": "new upstream\n"})
+        api = FakeAPI(self.toy.base, upstream)
+        api.rows = [run_row("main", self.toy.base)]
+        sync.synchronize(self.toy.path, api, self.toy.base)
+        self.assertEqual("actions/workflows/8/dispatches", api.posts[0][0])
+        self.assertEqual(self.toy.base, api.posts[0][1]["inputs"]["expected_source_sha"])
 
     def test_watcher_workflow_has_only_temporary_token_and_trusted_main_entry(self):
         text = (Path(__file__).resolve().parents[1] / ".github/workflows/root-upstream-sync.yml").read_text()

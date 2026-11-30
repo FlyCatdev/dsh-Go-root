@@ -177,6 +177,9 @@ def require_ci(sha):
 def source_event(event, event_name, repository, ref, sha):
     context(repository, ref, sha)
     if event_name == "workflow_dispatch":
+        expected = event.get("inputs", {}).get("expected_source_sha", "")
+        require(type(expected) is str and (not expected or SHA.fullmatch(expected) and expected == sha),
+                "Manual dispatch source SHA changed; build blocked before compilation or signing")
         publish = event.get("inputs", {}).get("publish", False)
         require(type(publish) is bool or publish in ("true", "false"), "Invalid manual publication input")
         return {"sha": sha, "automatic": False, "publish": publish is True or publish == "true"}
@@ -225,7 +228,7 @@ def prepare(args):
     resolved = source_event(event, args.event_name, args.repository, args.ref, args.sha)
     require(run(["git", "rev-parse", "HEAD"]).strip() == resolved["sha"], "Checkout is not the triggering source SHA")
     version = artifact_version(args.pubspec, args.sequence)
-    skip = resolved["automatic"] and already_published(args.sha, args.cert)
+    skip = resolved["publish"] and already_published(args.sha, args.cert)
     outputs = {"sha": args.sha, "version": version, "tag": "v" + version,
                "publish": str(resolved["publish"]).lower(), "skip": str(skip).lower()}
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:

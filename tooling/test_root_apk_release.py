@@ -251,6 +251,20 @@ class RootApkReleaseTest(unittest.TestCase):
             with self.assertRaises(ValueError): release.source_event({"inputs": {"publish": value}}, "workflow_dispatch", release.REPOSITORY, "refs/heads/main", self.sha)
         with self.assertRaises(ValueError): release.source_event({}, "pull_request", release.REPOSITORY, "refs/heads/main", self.sha)
 
+    def test_automated_dispatch_source_assertion_blocks_main_race_before_build(self):
+        for value in ["", self.sha]:
+            result = release.source_event({"inputs": {"publish": "true", "expected_source_sha": value}},
+                                          "workflow_dispatch", release.REPOSITORY, "refs/heads/main", self.sha)
+            self.assertTrue(result["publish"])
+        for value in ["b" * 40, "bad", None, 1, []]:
+            with self.assertRaisesRegex(ValueError, "source SHA changed"):
+                release.source_event({"inputs": {"publish": "true", "expected_source_sha": value}},
+                                     "workflow_dispatch", release.REPOSITORY, "refs/heads/main", self.sha)
+        text = (MODULE.parents[1] / ".github/workflows/android-root-apk.yml").read_text()
+        self.assertIn("expected_source_sha:", text)
+        self.assertIn("'Root APK build-only'", text)
+        self.assertIn("github.event.workflow_run.head_sha || github.sha", text)
+
     def test_publish_ci_gate_rechecks_known_workflow_and_final_exact_result(self):
         workflow = {"id": self.workflow_id, "path": release.CI_PATH}
         for final in [self.ci(), self.ci(event="workflow_dispatch")]:
@@ -284,23 +298,23 @@ class RootApkReleaseTest(unittest.TestCase):
         with patch.object(release, "github", side_effect=api), patch.object(release, "lookup", return_value={"object": {"type": "commit", "sha": self.sha}}):
             self.assertFalse(release.already_published(self.sha, self.cert))
 
-    def test_prepare_pins_outputs_and_skips_only_automatic_published_source(self):
+    def test_prepare_skips_published_source_for_explicit_and_event_publication_only(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             pubspec = root / "pubspec.yaml"; pubspec.write_text("version: 1.4.1+1\n")
             event = root / "event.json"; event.write_text("{}")
-            for automatic, skip in [(True, True), (False, False)]:
-                output = root / ("outputs-" + str(automatic))
+            for automatic, publishing, skip in [(True, True, True), (False, True, True), (False, False, False)]:
+                output = root / ("outputs-" + str(automatic) + str(publishing))
                 args = argparse.Namespace(repository=release.REPOSITORY, ref="refs/heads/main", sha=self.sha, cert=self.cert,
                                           event_file=str(event), event_name="workflow_run" if automatic else "workflow_dispatch",
                                           pubspec=str(pubspec), sequence=self.sequence)
-                with patch.object(release, "source_event", return_value={"sha": self.sha, "automatic": automatic, "publish": True}), patch.object(release, "run", return_value=self.sha), patch.object(release, "already_published", return_value=True) as published, patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}), contextlib.redirect_stdout(io.StringIO()):
+                with patch.object(release, "source_event", return_value={"sha": self.sha, "automatic": automatic, "publish": publishing}), patch.object(release, "run", return_value=self.sha), patch.object(release, "already_published", return_value=True) as published, patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}), contextlib.redirect_stdout(io.StringIO()):
                     release.prepare(args)
                     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
                     self.assertEqual(self.sha, values["sha"])
                     self.assertEqual(self.version, values["version"])
                     self.assertEqual(str(skip).lower(), values["skip"])
-                    self.assertEqual(1 if automatic else 0, published.call_count)
+                    self.assertEqual(1 if publishing else 0, published.call_count)
 
     def test_api_permission_or_network_errors_are_not_absence(self):
         for result in [subprocess.CompletedProcess([], 1, "", "gh: Forbidden (HTTP 403)"),

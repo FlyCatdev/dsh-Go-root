@@ -16,6 +16,8 @@ from urllib.parse import quote
 REPOSITORY = "FlyCatdev/dsh-Go-root"
 UPSTREAM = "ccch1mneyyy/dsh-Go"
 CI_PATH = ".github/workflows/ci.yml"
+APK_PATH = ".github/workflows/android-root-apk.yml"
+APK_NAME = "Android Root APK"
 SHA = re.compile(r"[0-9a-f]{40}")
 CONTROLS = (
     ".github/workflows", "tooling/root_apk_release.py", "tooling/test_root_apk_release.py",
@@ -195,6 +197,13 @@ class GitHub:
         require(row.get("path") == CI_PATH and row.get("state") == "active", "Trusted CI workflow is unavailable")
         return row["id"]
 
+    def root_workflow(self):
+        row = self.api("GET", "actions/workflows/android-root-apk.yml")
+        require(row.get("path") == APK_PATH and row.get("name") == APK_NAME and
+                row.get("state") == "active" and type(row.get("id")) is int,
+                "Trusted Root APK workflow is unavailable")
+        return row["id"]
+
     def runs(self, workflow, branch, sha):
         path = ("actions/workflows/" + str(workflow) + "/runs?branch=" + quote(branch, safe="") +
                 "&head_sha=" + sha + "&per_page=100")
@@ -209,12 +218,14 @@ def select_run(rows, workflow, branch, sha):
     return max(matches, key=lambda row: row["id"]) if matches else None
 
 
-def ensure_ci(api, workflow, branch, sha, wait=False, timeout=2400, clock=None, sleep=None):
+def ensure_ci(api, workflow, branch, sha, wait=False, timeout=2400, clock=None, sleep=None, deadline=None):
     clock = clock or time.monotonic
     sleep = sleep or time.sleep
-    deadline = clock() + timeout
+    deadline = clock() + timeout if deadline is None else deadline
     row = select_run(api.runs(workflow, branch, sha), workflow, branch, sha)
     if row is None:
+        require(clock() < deadline, "Shared reconciliation deadline exceeded; resume on the next check")
+        require(api.ref(branch) == sha, "CI source branch moved; stop instead of dispatching another SHA")
         api.api("POST", "actions/workflows/" + str(workflow) + "/dispatches", {"ref": branch})
         # Dispatch is asynchronous. Discover, do not dispatch again after an uncertain timeout.
         discover = min(deadline, clock() + 120)
@@ -230,13 +241,56 @@ def ensure_ci(api, workflow, branch, sha, wait=False, timeout=2400, clock=None, 
             return row
         if not wait:
             return row
-        require(clock() < deadline, "Candidate CI deadline exceeded; main remains unchanged")
+        require(clock() < deadline, "Shared CI deadline exceeded; next check reconciles the current main")
         sleep(20)
         row = api.api("GET", "actions/runs/" + str(row["id"]))
         require(select_run([row], workflow, branch, sha) is not None, "CI is not the expected own-fork run")
 
 
+def select_root_run(rows, workflow, sha):
+    # workflow_run's default-branch head alone is NOT its actual build source. Only
+    # publishing runs have this canonical title, computed by our protected workflow.
+    matches = [row for row in rows if row.get("workflow_id") == workflow and
+               row.get("head_branch") == "main" and row.get("head_sha") == sha and
+               row.get("event") in {"workflow_dispatch", "workflow_run"} and
+               row.get("display_title") == "Root APK " + sha and
+               row.get("repository", {}).get("full_name") == REPOSITORY and
+               row.get("head_repository", {}).get("full_name") == REPOSITORY]
+    return max(matches, key=lambda row: row["id"]) if matches else None
+
+
+def ensure_root_apk(api, sha, deadline, clock=None, sleep=None):
+    clock = clock or time.monotonic
+    sleep = sleep or time.sleep
+    require(api.ref("main") == sha, "Main moved before Root APK reconciliation; stop and recover next check")
+    require(clock() < deadline, "Shared reconciliation deadline exceeded before Root APK discovery")
+    workflow = api.root_workflow()
+    row = select_root_run(api.runs(workflow, "main", sha), workflow, sha)
+    if row is None:
+        require(clock() < deadline, "Shared reconciliation deadline exceeded before Root APK dispatch")
+        require(api.ref("main") == sha, "Main moved before Root APK dispatch; no different-source request")
+        api.api("POST", "actions/workflows/" + str(workflow) + "/dispatches",
+                {"ref": "main", "inputs": {"publish": "true", "expected_source_sha": sha}})
+        discover = min(deadline, clock() + 120)
+        while row is None and clock() < discover:
+            sleep(5)
+            require(api.ref("main") == sha, "Main moved during Root APK dispatch; inspect expected-source guard")
+            row = select_root_run(api.runs(workflow, "main", sha), workflow, sha)
+        require(row is not None, "Root APK dispatch submitted but exact-source run not registered; inspect before retry")
+    if row["status"] == "completed":
+        require(row["conclusion"] == "success", "Root APK run did not succeed; inspect/rerun it manually: " + str(row["id"]))
+    return row
+
+
+def reconcile_main(api, workflow, sha, deadline):
+    main_ci = ensure_ci(api, workflow, "main", sha, wait=True, deadline=deadline)
+    require(main_ci["conclusion"] == "success", "Root APK requires successful exact-source main CI")
+    root = ensure_root_apk(api, sha, deadline)
+    return {"main_ci": main_ci["id"], "root_apk": root["id"], "root_apk_status": root["status"]}
+
+
 def synchronize(repo, api, source_sha, timeout=2400):
+    deadline = time.monotonic() + timeout
     require(git(repo, "rev-parse", "HEAD") == source_sha, "Helper checkout is not its trusted source SHA")
     require(not git(repo, "status", "--porcelain"), "Trusted helper checkout must be clean")
     base = api.ref("main")
@@ -246,8 +300,13 @@ def synchronize(repo, api, source_sha, timeout=2400):
     check_root(repo, base)
     workflow = api.workflow()
     if git(repo, "merge-base", "--is-ancestor", upstream, base, check=False).returncode == 0:
-        main_ci = ensure_ci(api, workflow, "main", base, timeout=timeout)
-        return {"state": "upstream-present", "main_sha": base, "upstream_sha": upstream, "main_ci": main_ci["id"]}
+        ready = reconcile_main(api, workflow, base, deadline)
+        return {"state": "upstream-present", "main_sha": base, "upstream_sha": upstream, **ready}
+    # Recover an already-green main's missing APK before considering a newer upstream,
+    # so repeated promotions cannot starve APK dispatch when CI consumes the budget.
+    existing = select_run(api.runs(workflow, "main", base), workflow, "main", base)
+    if existing is not None and existing["status"] == "completed" and existing["conclusion"] == "success":
+        ensure_root_apk(api, base, deadline)
     branch = branch_name(base, upstream)
     candidate = api.ref(branch)
     if candidate is not None:
@@ -259,14 +318,16 @@ def synchronize(repo, api, source_sha, timeout=2400):
     else:
         with merge_candidate(repo, base, upstream) as candidate:
             require(api.ref(branch) is None, "Candidate ref appeared; inspect instead of overwriting")
+            require(time.monotonic() < deadline, "Shared reconciliation deadline exceeded before candidate push")
             api.push_candidate(repo, branch, candidate)
-    checked = ensure_ci(api, workflow, branch, candidate, wait=True, timeout=timeout)
+    checked = ensure_ci(api, workflow, branch, candidate, wait=True, deadline=deadline)
     require(checked["conclusion"] == "success", "Candidate CI is not successful")
     validate_candidate(repo, candidate, base, upstream)
+    require(time.monotonic() < deadline, "Shared reconciliation deadline exceeded before main promotion")
     api.promote(base, candidate)
-    main_ci = ensure_ci(api, workflow, "main", candidate, timeout=timeout)
+    ready = reconcile_main(api, workflow, candidate, deadline)
     return {"state": "promoted", "main_sha": candidate, "upstream_sha": upstream,
-            "candidate": branch, "candidate_ci": checked["id"], "main_ci": main_ci["id"]}
+            "candidate": branch, "candidate_ci": checked["id"], **ready}
 
 
 def main():
