@@ -243,8 +243,9 @@ bool isOwnRootRelease(ReleaseInfo release) {
       asset.name != apkAssetName(version, ApkFlavor.arm64) ||
       asset.size == null ||
       asset.size! <= 0 ||
-      !isOwnRootReleaseUrl(asset.url, tag: release.tag, name: asset.name))
+      !isOwnRootReleaseUrl(asset.url, tag: release.tag, name: asset.name)) {
     return false;
+  }
   final sums = release.checksumsUrl;
   return asset.sha256 != null || sums != null && isOwnRootReleaseUrl(sums, tag: release.tag, name: checksumsName);
 }
@@ -257,8 +258,9 @@ ReleaseInfo parseRootGithubReleases(Object? json) {
     if (entry is! Map || entry['draft'] != false) continue;
     try {
       final release = parseGithubRelease(entry);
-      if (isOwnRootRelease(release) && (newest == null || release.version.isNewerThan(newest.version)))
+      if (isOwnRootRelease(release) && (newest == null || release.version.isNewerThan(newest.version))) {
         newest = release;
+      }
     } on Object {
       // One malformed/draft entry must not hide other usable published Root releases.
     }
